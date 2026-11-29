@@ -23,6 +23,9 @@ from bmfm_targets.models.model_utils import (
 )
 from bmfm_targets.models.predictive.attentions import attention_factory
 from bmfm_targets.models.predictive.layers import (
+    FieldDecoder,
+    NearIdentityLinear,
+    PerceiverWCEDDecoder,
     SCEmbeddingsLayer,
     SCIntermediate,
     SCMultiTaskHead,
@@ -377,7 +380,9 @@ class SCBertPreTrainedModel(AttentionMaskMixin, PreTrainedModel):
 
     def _init_weights(self, module):
         """Initialize the weights. For the embedding layers - the initialization is in layers.py."""
-        if isinstance(module, nn.Linear):
+        if isinstance(module, NearIdentityLinear):
+            module.reset_parameters()
+        elif isinstance(module, nn.Linear):
             # Slightly different from the TF version which uses truncated_normal for initialization
             # cf https://github.com/pytorch/pytorch/pull/5617
             # transformers v5 wraps initialize_weights with guard_torch_init_functions, so
@@ -388,6 +393,9 @@ class SCBertPreTrainedModel(AttentionMaskMixin, PreTrainedModel):
         elif isinstance(module, nn.LayerNorm):
             nn.init.zeros_(module.bias)
             nn.init.ones_(module.weight)
+        elif isinstance(module, FieldDecoder | PerceiverWCEDDecoder):
+            # Not nn.Linear subclasses, so the branch above misses their weight and bias
+            module.reset_parameters()
 
     def _set_gradient_checkpointing(self, module, value=False):
         if isinstance(module, SCBertEncoder):

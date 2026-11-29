@@ -21,9 +21,9 @@ from ..model_utils import (
 
 def extract_field_embeddings(
     embeddings_module: nn.Module, config: SCModelConfigBase
-) -> dict[str, nn.Parameter] | None:
+) -> dict[str, nn.Embedding] | None:
     """
-    Extract field embedding weights from an embeddings module for weight tying.
+    Collect the field embedding layers a decoder can tie its weight to.
 
     Args:
     ----
@@ -32,20 +32,67 @@ def extract_field_embeddings(
 
     Returns:
     -------
-        Dict mapping field names to embedding weights, or None if tying disabled
+        Dict mapping field names to their nn.Embedding, or None if tying disabled
     """
     if not getattr(config, "tie_word_embeddings", False):
         return None
 
     embeddings = {}
     for field in config.fields:
-        embedding_attr = f"{field.field_name}_embeddings"
-        if hasattr(embeddings_module, embedding_attr):
-            embedding_layer = getattr(embeddings_module, embedding_attr)
-            if isinstance(embedding_layer, nn.Embedding):
-                embeddings[field.field_name] = embedding_layer.weight
+        embedding_layer = getattr(
+            embeddings_module, f"{field.field_name}_embeddings", None
+        )
+        if isinstance(embedding_layer, nn.Embedding):
+            embeddings[field.field_name] = embedding_layer
 
     return embeddings if embeddings else None
+
+
+def resolve_tied_weight(source: nn.Module | nn.Parameter) -> nn.Parameter:
+    return source.weight if isinstance(source, nn.Module) else source
+
+
+class NearIdentityLinear(nn.Linear):
+    """
+    Square projection initialized to identity plus noise, so Adam sees a nonzero gradient
+    from the first step. Initializes itself as a leaf module, which transformers 5 always
+    visits; it can skip a parent that owns no parameters of its own.
+    """
+
+    def __init__(self, dim: int, std: float):
+        self.__dict__["init_std"] = std
+        super().__init__(dim, dim, bias=False)
+
+    def reset_parameters(self) -> None:
+        if getattr(self.weight, "_is_hf_initialized", False):
+            return
+        with torch.no_grad():
+            self.weight.copy_(
+                torch.eye(
+                    *self.weight.shape,
+                    dtype=self.weight.dtype,
+                    device=self.weight.device,
+                )
+                + torch.randn_like(self.weight) * self.init_std
+            )
+
+
+class TiedWeightMixin:
+    """Exposes ``self.weight`` from a tied embedding without registering it on this module."""
+
+    def _tie_weight(self, source: nn.Module | nn.Parameter) -> None:
+        # Kept out of _parameters/_buffers and read live: transformers 5 from_pretrained
+        # replaces the embedding's Parameter object, which would strand a registered alias.
+        self.__dict__["_tied_source"] = source
+
+    @property
+    def is_tied(self) -> bool:
+        return self.__dict__.get("_tied_source") is not None
+
+    def __getattr__(self, name: str):
+        if name == "weight" and self.__dict__.get("_tied_source") is not None:
+            return resolve_tied_weight(self.__dict__["_tied_source"])
+        return super().__getattr__(name)
 
 
 class SCEmbeddingsLayer(nn.Module):
@@ -659,14 +706,14 @@ class PerceiverCrossAttentionLayer(nn.Module):
         return gene_state
 
 
-class PerceiverWCEDDecoder(nn.Module):
+class PerceiverWCEDDecoder(TiedWeightMixin, nn.Module):
     """
     Perceiver IO-style WCED decoder with owned weight matrix.
 
     Gene identity vectors (weight matrix rows) serve as queries that cross-attend
     to K CLS tokens from the encoder. The decoder owns the weight matrix directly
     (with optional tying to gene embeddings) and applies cross-attention layers
-    followed by einsum-based projection to produce [B, V, N] outputs.
+    followed by einsum-based projection to produce [B, 1, V, N] outputs.
 
     Architecture:
         1. Weight matrix [V, D] (owned or tied) provides gene query vectors
@@ -698,7 +745,7 @@ class PerceiverWCEDDecoder(nn.Module):
         num_decoder_layers: int = 2,
         num_heads: int = 8,
         dropout: float = 0.0,
-        embedding_weight: torch.nn.Parameter | None = None,
+        embedding_weight: nn.Module | nn.Parameter | None = None,
         bottleneck_dim: int | None = None,
         ffn_ratio: int = 4,
     ):
@@ -718,6 +765,7 @@ class PerceiverWCEDDecoder(nn.Module):
         self.detach_gradients = getattr(config, "detach_decoder_gradients", False)
         self.bottleneck_dim = bottleneck_dim
         self.num_decoder_layers = num_decoder_layers
+        self.initializer_range = getattr(config, "initializer_range", 0.02)
 
         # Effective dimension after optional bottleneck
         effective_dim = (
@@ -739,8 +787,7 @@ class PerceiverWCEDDecoder(nn.Module):
         # Weight matrix: [V, effective_dim]
         # Tied to gene embeddings if provided, otherwise independently learned
         if embedding_weight is not None:
-            # Validate dimension compatibility
-            embedding_dim = embedding_weight.shape[1]
+            embedding_dim = resolve_tied_weight(embedding_weight).shape[1]
             if embedding_dim != effective_dim:
                 raise ValueError(
                     f"Embedding weight dimension mismatch: embedding has {embedding_dim} "
@@ -748,12 +795,9 @@ class PerceiverWCEDDecoder(nn.Module):
                     f"(bottleneck_dim={bottleneck_dim}, hidden_size={config.hidden_size}). "
                     f"When using tied weights with bottleneck, embedding must be pre-compressed."
                 )
-            # Tied weight: register as buffer (non-persistent, points to external parameter)
-            self.register_buffer("weight", embedding_weight, persistent=False)
+            self._tie_weight(embedding_weight)
         else:
-            # Independent weight: allocate new parameter
             self.weight = nn.Parameter(torch.empty(vocab_size, effective_dim))
-            nn.init.normal_(self.weight, std=config.initializer_range)
 
         # Cross-attention layers: operate at effective_dim (bottleneck or full)
         # This avoids the expensive D' → D lift when using bottleneck
@@ -776,7 +820,6 @@ class PerceiverWCEDDecoder(nn.Module):
                 effective_dim * num_outputs_per_target,
                 bias=False,
             )
-            nn.init.normal_(self.adapter.weight, std=config.initializer_range)
         else:
             self.adapter = None
 
@@ -785,6 +828,15 @@ class PerceiverWCEDDecoder(nn.Module):
             self.bias = nn.Parameter(torch.zeros(vocab_size, num_outputs_per_target))
         else:
             self.bias = nn.Parameter(torch.zeros(vocab_size))
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        # nn.init.* only: transformers 5 guards these so weights loaded from a checkpoint are kept
+        if not self.is_tied:
+            nn.init.normal_(self.weight, std=self.initializer_range)
+        if self.adapter is not None:
+            nn.init.normal_(self.adapter.weight, std=self.initializer_range)
+        nn.init.zeros_(self.bias)
 
     @property
     def decode_from(self) -> None:
@@ -799,7 +851,7 @@ class PerceiverWCEDDecoder(nn.Module):
 
         Returns:
         -------
-            [B, V, N] — per-gene logits.
+            [B, 1, V, N] per-gene logits, or [B, 1, V] when N == 1.
         """
         B = hidden_states.size(0)
         cls_tokens = hidden_states[:, : self.num_cls_tokens, :]  # [B, K, D]
@@ -833,7 +885,7 @@ class PerceiverWCEDDecoder(nn.Module):
             scores = torch.einsum("bvd,vd->bv", per_gene, weight)  # [B, V]
             if self.bias is not None:
                 scores = scores + self.bias
-            output = scores.unsqueeze(-1)  # [B, V, 1]
+            output = scores
         else:
             expanded = self.adapter(per_gene)  # [B, V, D'*N]
             B, V_, DN = expanded.shape
@@ -846,13 +898,18 @@ class PerceiverWCEDDecoder(nn.Module):
                 scores = scores + self.bias
             output = scores
 
-        return output
+        # A length-1 sequence, so the output matches a FieldDecoder read from one token
+        return output.unsqueeze(1)
 
 
-class FieldDecoder(nn.Module):
+class FieldDecoder(TiedWeightMixin, nn.Module):
     """
-    Lean FieldDecoder supporting weight tying, stop-gradient, and WCED.
-    Does NOT inherit from nn.Linear to avoid allocating unused weights when tying.
+    Linear decoder over a vocabulary, optionally tied to that vocabulary's embeddings.
+
+    Untied, it keeps the flat ``[V*N, D]`` weight and ``[V*N]`` bias of the original
+    nn.Linear decoder, so existing checkpoints load unchanged. Tied, the N outputs share
+    one ``[V, D]`` matrix: an adapter maps each token to N query vectors (or N per-head
+    projections transform the matrix) and the bias is ``[V, N]``, or ``[V]`` if N == 1.
     """
 
     def __init__(
@@ -860,9 +917,9 @@ class FieldDecoder(nn.Module):
         config: SCModelConfigBase,
         output_size: int = 1,
         num_outputs_per_target: int = 1,
-        embedding_weight: nn.Parameter | None = None,
+        embedding_weight: nn.Module | nn.Parameter | None = None,
         bottleneck_dim: int | None = None,
-        num_decode_tokens: int = 1,  # Number of tokens to decode from (for expansion)
+        num_decode_tokens: int = 1,
     ):
         super().__init__()
         self.output_size = output_size
@@ -870,314 +927,111 @@ class FieldDecoder(nn.Module):
         self.detach_gradients = getattr(config, "detach_decoder_gradients", False)
         self.bottleneck_dim = bottleneck_dim
         self.num_decode_tokens = num_decode_tokens
-
-        # Validation: Check dimension compatibility
-        if embedding_weight is not None:
-            # When using bottleneck with tied weights, embedding must match bottleneck_dim
-            # (embedding should be pre-compressed to bottleneck dimension)
-            # Without bottleneck, embedding must match hidden_size
-            expected_dim = (
-                bottleneck_dim if bottleneck_dim is not None else config.hidden_size
-            )
-            embedding_dim = embedding_weight.shape[1]
-            if embedding_dim != expected_dim:
-                raise ValueError(
-                    f"Embedding weight dimension mismatch: embedding has {embedding_dim} "
-                    f"but expected {expected_dim} "
-                    f"(bottleneck_dim={bottleneck_dim}, hidden_size={config.hidden_size}). "
-                    f"When using tied weights with bottleneck, embedding must be pre-compressed to bottleneck_dim."
-                )
+        self.initializer_range = getattr(config, "initializer_range", 0.02)
 
         if bottleneck_dim is not None and bottleneck_dim > config.hidden_size:
             raise ValueError(
                 f"Bottleneck dimension ({bottleneck_dim}) cannot exceed hidden_size ({config.hidden_size})"
             )
-
-        # Bottleneck projection: Compress hidden_size -> bottleneck_dim per token
-        if bottleneck_dim is not None:
-            self.bottleneck_proj = nn.Linear(
-                config.hidden_size, bottleneck_dim, bias=False
-            )
-            effective_dim = bottleneck_dim
-        else:
-            self.bottleneck_proj = (
-                None  # Explicit: no projection when bottleneck not specified
-            )
-            effective_dim = config.hidden_size
-
-        # Multi-token expansion: effective dimension scales with number of decode tokens
-        effective_dim_total = effective_dim * num_decode_tokens
-
-        # Per-head projections: Replace adapter with N separate projections on weight side
-        # This breaks linear composability (adapter can't absorb per-head projections)
-        # Only enabled when: decoder_projection=True AND tied weights AND WCED (N>1)
-        use_per_head_projections = (
-            getattr(config, "decoder_projection", False)
-            and embedding_weight is not None
-            and num_outputs_per_target > 1
+        effective_dim = (
+            bottleneck_dim if bottleneck_dim is not None else config.hidden_size
+        )
+        self.bottleneck_proj = (
+            nn.Linear(config.hidden_size, bottleneck_dim, bias=False)
+            if bottleneck_dim is not None
+            else None
         )
 
-        if use_per_head_projections:
-            # N separate projections on weight side, each [effective_dim, effective_dim]
-            self.head_projections = nn.ModuleList(
-                [
-                    nn.Linear(effective_dim, effective_dim, bias=False)
-                    for _ in range(num_outputs_per_target)
-                ]
+        tied = embedding_weight is not None
+        if tied:
+            embedding_dim = resolve_tied_weight(embedding_weight).shape[1]
+            if embedding_dim != effective_dim:
+                raise ValueError(
+                    f"Embedding weight dimension mismatch: embedding has {embedding_dim} "
+                    f"but expected {effective_dim} "
+                    f"(bottleneck_dim={bottleneck_dim}, hidden_size={config.hidden_size}). "
+                    f"When using tied weights with bottleneck, embedding must be pre-compressed to bottleneck_dim."
+                )
+            self._tie_weight(embedding_weight)
+
+        decoder_projection = getattr(config, "decoder_projection", False) and tied
+        use_per_head = decoder_projection and num_outputs_per_target > 1
+        self.head_projections = (
+            nn.ModuleList(
+                NearIdentityLinear(effective_dim, self.initializer_range)
+                for _ in range(num_outputs_per_target)
             )
-            # Initialize each projection as identity + small noise
-            for proj in self.head_projections:
-                nn.init.eye_(proj.weight)
-                noise_std = getattr(config, "initializer_range", 0.02)
-                proj.weight.data += torch.randn_like(proj.weight) * noise_std
-
-            # No adapter when using per-head projections
-            self.adapter = None
-            self.decoder_proj = None  # Per-head projections replace single projection
-        else:
-            # Original adapter logic
-            # Adapter: Needed when we have dimensionality transformation requirements
-            # 1. WCED: num_outputs_per_target > 1 (multiple outputs per class)
-            # 2. Multi-token: num_decode_tokens > 1 (concatenated token representations)
-            # This is independent of weight tying
-            if num_outputs_per_target > 1 or num_decode_tokens > 1:
-                self.adapter = nn.Linear(
-                    effective_dim_total,
-                    effective_dim * num_outputs_per_target,
-                    bias=False,
-                )
-            else:
-                self.adapter = None
-
-            # Bilinear projection: learned transform on tied embeddings before decoding
-            # Only makes sense with tied weights (provides learnable capacity)
-            # Operates in effective_dim space (bottleneck_dim if specified, else hidden_size)
-            proj_dim = effective_dim
-            if (
-                getattr(config, "decoder_projection", False)
-                and embedding_weight is not None
-            ):
-                self.decoder_proj = nn.Linear(proj_dim, proj_dim, bias=False)
-                # Initialize to identity + small noise to break symmetry for Adam
-                # This gives Adam a nonzero gradient signal from step 1
-                nn.init.eye_(self.decoder_proj.weight)
-                noise_std = getattr(config, "initializer_range", 0.02)
-                self.decoder_proj.weight.data += (
-                    torch.randn_like(self.decoder_proj.weight) * noise_std
-                )
-            else:
-                self.decoder_proj = None
-
-            self.head_projections = None  # Mark as not using per-head mode
-
-        # Weight handling: Reuse embedding weight or allocate new
-        if embedding_weight is not None:
-            # Tied weights: Use provided embedding weight directly
-            # Register as buffer to avoid optimizer confusion (weight is owned by embedding layer)
-            self.register_buffer("weight", embedding_weight, persistent=False)
-
-            # Bias handling: per-head mode needs separate bias vectors
-            if use_per_head_projections:
-                # Each head gets its own bias: [V] per head
-                self.head_biases = nn.ParameterList(
-                    [
-                        nn.Parameter(torch.zeros(output_size))
-                        for _ in range(num_outputs_per_target)
-                    ]
-                )
-                self.bias = None  # Don't use shared bias
-            else:
-                # Original bias logic for adapter mode
-                # Bias shape: [V, N] for WCED (N>1), [V] for standard (N==1)
-                if num_outputs_per_target > 1:
-                    self.bias = nn.Parameter(
-                        torch.zeros(output_size, num_outputs_per_target)
-                    )
-                else:
-                    self.bias = nn.Parameter(torch.zeros(output_size))
-                self.head_biases = None
-        else:
-            # Independent weights: Allocate new weight matrix
-            # When using adapter:
-            #   - Adapter outputs: effective_dim * num_outputs_per_target
-            #   - After reshape: [..., N, effective_dim]
-            #   - Weight expects: effective_dim input, output_size output
-            # When not using adapter:
-            #   - Input: effective_dim_total
-            #   - Weight expects: effective_dim_total input, output_size * num_outputs_per_target output
-            if self.adapter:
-                weight_input_dim = effective_dim
-                weight_output_dim = output_size
-            else:
-                weight_input_dim = effective_dim_total
-                weight_output_dim = output_size * num_outputs_per_target
-
-            self.weight = nn.Parameter(torch.empty(weight_output_dim, weight_input_dim))
-            # Bias shape: [V, N] when using adapter (WCED), [V*N] otherwise
-            if self.adapter:
-                if num_outputs_per_target > 1:
-                    self.bias = nn.Parameter(
-                        torch.zeros(output_size, num_outputs_per_target)
-                    )
-                else:
-                    self.bias = nn.Parameter(torch.zeros(output_size))
-            else:
-                self.bias = nn.Parameter(torch.zeros(weight_output_dim))
-            nn.init.normal_(self.weight, std=config.initializer_range)
-            self.head_biases = None  # Not using per-head mode with untied weights
-
-    def _load_from_state_dict(
-        self,
-        state_dict,
-        prefix,
-        local_metadata,
-        strict,
-        missing_keys,
-        unexpected_keys,
-        error_msgs,
-    ):
-        """
-        Handle backward compatibility with old FieldDecoder (nn.Linear-based).
-
-        Old checkpoints (main branch):
-        - weight: [output_size * num_outputs_per_target, hidden_size]
-        - bias: [output_size * num_outputs_per_target]  (1D, flattened)
-
-        New code (this branch) with WCED:
-        - weight: [output_size, hidden_size] (when using adapter)
-        - bias: [output_size, num_outputs_per_target] (2D)
-
-        Migration strategy for WCED (N=2):
-        Old checkpoint trained with single decoder has bias [V*2] = [b0, b1, b2, b3, ...]
-        New config with 2 decoders needs bias [V, 2] where both columns get same init.
-        We reshape [V*2] -> [V, 2] which gives each gene its original two bias values.
-        """
-        bias_key = prefix + "bias"
-        old_bias = state_dict.get(bias_key)
-
-        # Handle bias reshaping for WCED (num_outputs_per_target > 1)
-        if (
-            old_bias is not None
-            and hasattr(self, "bias")
-            and isinstance(self.bias, nn.Parameter)
-        ):
-            expected_shape = self.bias.shape
-            old_shape = old_bias.shape
-
-            if old_shape != expected_shape:
-                # Case 1: Old 1D [V*N] -> New 2D [V, N] (WCED with adapter)
-                if len(old_shape) == 1 and len(expected_shape) == 2:
-                    V, N = expected_shape
-                    if old_bias.numel() == V * N:
-                        # Reshape [V*N] -> [V, N]
-                        # Old bias layout: [gene0_out0, gene0_out1, gene1_out0, gene1_out1, ...]
-                        # New layout: [[gene0_out0, gene0_out1], [gene1_out0, gene1_out1], ...]
-                        state_dict[bias_key] = old_bias.view(V, N)
-                        logger.info(
-                            f"Reshaped old bias from {old_shape} to {expected_shape} "
-                            f"for WCED backward compatibility"
-                        )
-                    else:
-                        error_msgs.append(
-                            f"Cannot reshape bias: old shape {old_shape} has {old_bias.numel()} "
-                            f"elements but expected {V * N} for shape {expected_shape}"
-                        )
-
-                # Case 2: Both 1D but different sizes - config mismatch
-                elif len(old_shape) == 1 and len(expected_shape) == 1:
-                    if old_bias.numel() != self.bias.numel():
-                        error_msgs.append(
-                            f"Bias size mismatch: old {old_shape} vs new {expected_shape}. "
-                            f"This likely means output_size changed."
-                        )
-
-                # Case 3: Other mismatches
-                else:
-                    error_msgs.append(
-                        f"Unexpected bias shape mismatch: old {old_shape} vs new {expected_shape}"
-                    )
-
-        # Call parent implementation to actually load the state dict
-        super()._load_from_state_dict(
-            state_dict,
-            prefix,
-            local_metadata,
-            strict,
-            missing_keys,
-            unexpected_keys,
-            error_msgs,
+            if use_per_head
+            else None
         )
+        self.decoder_proj = (
+            NearIdentityLinear(effective_dim, self.initializer_range)
+            if decoder_projection and not use_per_head
+            else None
+        )
+        self.adapter = (
+            nn.Linear(
+                effective_dim * num_decode_tokens,
+                effective_dim * num_outputs_per_target,
+                bias=False,
+            )
+            if tied
+            and not use_per_head
+            and (num_outputs_per_target > 1 or num_decode_tokens > 1)
+            else None
+        )
+
+        if not tied:
+            self.weight = nn.Parameter(
+                torch.empty(
+                    output_size * num_outputs_per_target,
+                    effective_dim * num_decode_tokens,
+                )
+            )
+            self.bias = nn.Parameter(torch.zeros(output_size * num_outputs_per_target))
+        elif num_outputs_per_target > 1:
+            self.bias = nn.Parameter(torch.zeros(output_size, num_outputs_per_target))
+        else:
+            self.bias = nn.Parameter(torch.zeros(output_size))
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        # nn.init.* only: transformers 5 guards these so weights loaded from a checkpoint are kept
+        if not self.is_tied:
+            nn.init.normal_(self.weight, std=self.initializer_range)
+        nn.init.zeros_(self.bias)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        # Bottleneck projection: Compress hidden dimension per token if specified
         if self.bottleneck_proj is not None:
             hidden_states = self.bottleneck_proj(hidden_states)
 
-        # Stop-gradient: detach weight to block direct decoder→embedding gradients (Path B)
-        # Keep hidden_states attached so gradients flow through encoder (Path A)
+        # Stop-gradient blocks the decoder->embedding path; the encoder path stays attached
         weight = self.weight.detach() if self.detach_gradients else self.weight
 
-        # Per-head projection path: N separate projections on weight side
         if self.head_projections is not None:
-            # Each head gets its own projected vocabulary view
-            outputs = []
-            for head_idx, proj in enumerate(self.head_projections):
-                # Project weight for this head: [V, D] → [V, D]
-                W_head = proj(weight)
+            outputs = [
+                torch.matmul(hidden_states, proj(weight).t())
+                for proj in self.head_projections
+            ]
+            return torch.stack(outputs, dim=-1) + self.bias
 
-                # Decode: [B, L, D] @ [D, V] → [B, L, V]
-                out = torch.matmul(hidden_states, W_head.t())
-
-                # Add head-specific bias: [V]
-                out = out + self.head_biases[head_idx].unsqueeze(0).unsqueeze(0)
-
-                outputs.append(out)
-
-            # Stack heads: [B, L, V, N]
-            output = torch.stack(outputs, dim=-1)
-            return output
-
-        # Bilinear projection: learned rotation of tied embeddings into prediction space
-        # Applied after detach (if enabled) but before adapter
         if self.decoder_proj is not None:
-            # weight: [V, D] -> decoder_proj -> [V, D] (same shape, learned transform)
             weight = self.decoder_proj(weight)
 
-        # WCED with weight tying: use adapter
         if self.adapter is not None:
-            # [B, L, D] -> [B, L, D*N] where D is effective_dim (bottleneck_dim or hidden_size)
-            hidden_states = self.adapter(hidden_states)
-            # [B, L, D*N] -> [B, L, N, D]
-            hidden_states = hidden_states.view(
-                *hidden_states.shape[:-1],
-                self.num_outputs_per_target,
-                -1,
+            queries = self.adapter(hidden_states).view(
+                *hidden_states.shape[:-1], self.num_outputs_per_target, -1
             )
-            # [B, L, N, D] @ [V, D].T -> [B, L, N, V]
-            output = torch.matmul(hidden_states, weight.t())
-            # [B, L, N, V] -> [B, L, V, N] (match expected shape)
-            output = output.swapaxes(-1, -2)
-            # Add bias in-place to avoid memory spike
-            # swapaxes returns non-contiguous view, but add_ handles broadcasting efficiently
-            output.add_(self.bias.unsqueeze(0).unsqueeze(0))
-            return output
+            # [..., N, D] @ [D, V] -> [..., N, V] -> [..., V, N]
+            output = torch.matmul(queries, weight.t()).swapaxes(-1, -2)
+            if self.num_outputs_per_target == 1:
+                return output.squeeze(-1) + self.bias
+            return output.add_(self.bias)
 
-        # Standard decoding (independent weights or tied without WCED)
-        # F.linear expects 1D bias
-        # For num_outputs_per_target==1, bias is [V, 1] and needs squeezing
-        # Use contiguous() to ensure no issues with view operations
-        if self.bias.ndim > 1:
-            bias = self.bias.squeeze(-1).contiguous()
-        else:
-            bias = self.bias
-        output = F.linear(hidden_states, weight, bias)
-
-        # Reshape for WCED with independent weights
+        output = F.linear(hidden_states, weight, self.bias)
         if self.num_outputs_per_target > 1:
             output = output.view(
-                *output.shape[:-1],
-                self.output_size,
-                self.num_outputs_per_target,
+                *output.shape[:-1], self.output_size, self.num_outputs_per_target
             )
         return output
 
@@ -1193,69 +1047,40 @@ class FieldDecoder(nn.Module):
         input_tensor = torch.cat(tokens, dim=-1).unsqueeze(1)
         return self(input_tensor).squeeze(1)
 
-    def _load_from_state_dict(
-        self,
-        state_dict,
-        prefix,
-        local_metadata,
-        strict,
-        missing_keys,
-        unexpected_keys,
-        error_msgs,
-    ):
-        """Backward compatibility: reshape old WCED weights to new format."""
-        weight_key = prefix + "weight"
-        adapter_key = prefix + "adapter.weight"
-        bias_key = prefix + "bias"
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        self._convert_state_dict_layout(state_dict, prefix)
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
-        # Handle old bias format [V*N] or [V] -> new format [V, N]
-        if bias_key in state_dict and self.num_outputs_per_target > 1:
-            old_bias = state_dict[bias_key]
-            expected_old_size = self.output_size * self.num_outputs_per_target
-
-            # Old format was [V*N] for WCED, reshape to [V, N]
-            if old_bias.shape[0] == expected_old_size:
-                state_dict[bias_key] = old_bias.view(
-                    self.output_size, self.num_outputs_per_target
-                )
-            # Old format was [V] for tied weights, expand to [V, N]
-            elif old_bias.shape[0] == self.output_size and len(old_bias.shape) == 1:
-                state_dict[bias_key] = (
-                    old_bias.unsqueeze(1)
-                    .expand(self.output_size, self.num_outputs_per_target)
-                    .clone()
-                )
-
-        # Old checkpoints have weight [V*N, D], new expects [V, D] + adapter
-        if (
-            weight_key in state_dict
-            and adapter_key not in state_dict
-            and self.adapter is not None
-        ):
-            old_weight = state_dict[weight_key]
-            expected_old_size = self.output_size * self.num_outputs_per_target
-
-            if old_weight.shape[0] == expected_old_size:
-                # Reshape [V*N, D] -> [V, N, D] -> [V, D] (take first)
-                state_dict[weight_key] = old_weight.view(
-                    self.output_size, self.num_outputs_per_target, -1
-                )[:, 0, :]
-
-                # Create identity adapter (preserves behavior)
-                D = old_weight.shape[1]
-                N = self.num_outputs_per_target
-                adapter = torch.eye(D).repeat(N, 1)  # [D*N, D]
-                state_dict[adapter_key] = adapter
-
-        super()._load_from_state_dict(
-            state_dict,
-            prefix,
-            local_metadata,
-            strict,
-            missing_keys,
-            unexpected_keys,
-            error_msgs,
+    def _convert_state_dict_layout(self, state_dict, prefix) -> None:
+        """Rewrite another decoder layout into this one; every conversion is exact."""
+        V, N = self.output_size, self.num_outputs_per_target
+        weight_key, adapter_key, bias_key = (
+            prefix + "weight",
+            prefix + "adapter.weight",
+            prefix + "bias",
         )
+        head_bias_keys = [f"{prefix}head_biases.{n}" for n in range(N)]
+        if all(k in state_dict for k in head_bias_keys):
+            state_dict[bias_key] = torch.stack(
+                [state_dict.pop(k) for k in head_bias_keys], dim=-1
+            )
+        bias = state_dict.get(bias_key)
+        if not self.is_tied:
+            # Untied decoders from pre-release builds carried an adapter. Fold it into the
+            # flat weight: out[v, n] = w_v . (A_n h) = (A_n^T w_v) . h
+            if adapter_key in state_dict and weight_key in state_dict:
+                adapter = state_dict.pop(adapter_key)
+                weight = state_dict[weight_key]
+                state_dict[weight_key] = torch.einsum(
+                    "vd,ndk->vnk", weight, adapter.view(N, weight.shape[1], -1)
+                ).reshape(V * N, -1)
+            if bias is not None and bias.ndim == 2:
+                state_dict[bias_key] = bias.reshape(-1)
+        elif self.bias.ndim == 2:
+            if bias is not None and bias.ndim == 1 and bias.numel() == V * N:
+                state_dict[bias_key] = bias.view(V, N)
+            elif bias is not None and bias.ndim == 1 and bias.numel() == V:
+                state_dict[bias_key] = bias.unsqueeze(1).expand(V, N).clone()
 
 
 class MVCFieldDecoder(nn.Module):
@@ -1347,7 +1172,7 @@ class LabelDecoder(nn.Module):
 
 
 class SCBaseFieldDecoder(nn.Module):
-    def __init__(self, config, embeddings: dict[str, nn.Parameter] | None = None):
+    def __init__(self, config, embeddings: dict[str, nn.Embedding] | None = None):
         super().__init__()
         self.config = config
         self.field_decoders = nn.ModuleDict()
@@ -1370,10 +1195,16 @@ class SCBaseFieldDecoder(nn.Module):
                 else:
                     output_dim = 1
 
-                # Extract embedding weight if tying is enabled
+                # Only vocabulary-valued outputs can tie; wced decodes vocab_field's vocabulary
                 embedding_weight = None
-                if should_tie and embeddings and field.field_name in embeddings:
-                    embedding_weight = embeddings[field.field_name]
+                tie_field = decoder_kwargs.get("vocab_field", field.field_name)
+                if (
+                    should_tie
+                    and embeddings
+                    and decode_mode in ("token_scores", "wced")
+                    and tie_field in embeddings
+                ):
+                    embedding_weight = embeddings[tie_field]
 
                 field_decoder_name = f"{field.field_name}_{decode_mode}"
                 field_decoder = make_field_decoder(

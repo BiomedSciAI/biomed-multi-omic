@@ -306,8 +306,9 @@ class TestMultiTokenDecoding:
         assert wced_decoder.bottleneck_proj is not None
         assert wced_decoder.bottleneck_proj.out_features == 192
 
-        # Adapter should use: 3 tokens * 192 dim = 576 input features
-        assert wced_decoder.adapter.in_features == 192 * 3
+        # Untied: one flat weight over the 3 concatenated 192-dim tokens
+        assert wced_decoder.adapter is None
+        assert wced_decoder.weight.shape == (100 * 2, 192 * 3)
 
     def test_multi_token_forward_shape(self):
         """Multi-token decoding produces correct output shape."""
@@ -480,9 +481,6 @@ class TestEmbeddingInjection:
         assert embedding_weight is not decoder_weight
         # Should have same shape
         assert embedding_weight.shape == decoder_weight.shape
-
-
-# Made with Bob
 
 
 class TestWCEDBottleneck:
@@ -829,9 +827,6 @@ class TestDimensionMismatch:
                 output_size=100,
                 bottleneck_dim=128,  # Invalid: > hidden_size
             )
-
-
-# Made with Bob
 
 
 class TestBilinearProjection:
@@ -1770,13 +1765,12 @@ class TestWCEDBiasShape4:
         ), f"Expected bias shape (100, 2), got {dec.bias.shape}"
 
     def test_wced_bias_shape_untied(self):
-        """Untied weights with adapter: bias should be [V, N] not [V*N]."""
+        """Untied weights keep the flat nn.Linear layout, so released checkpoints load as-is."""
         cfg = config.SCBertConfig(fields=[], hidden_size=64, initializer_range=0.02)
         dec = FieldDecoder(cfg, output_size=100, num_outputs_per_target=2)
-        assert dec.bias.shape == (
-            100,
-            2,
-        ), f"Expected bias shape (100, 2), got {dec.bias.shape}"
+        assert dec.bias.shape == (200,)
+        assert dec.weight.shape == (200, 64)
+        assert dec(torch.randn(2, 5, 64)).shape == (2, 5, 100, 2)
 
     def test_wced_bias_forward_broadcasting(self):
         """Verify bias broadcasts correctly in forward pass."""
@@ -1911,27 +1905,8 @@ class TestPerHeadProjections:
             embedding_weight=shared_w,
         )
 
-        assert hasattr(
-            decoder, "head_biases"
-        ), "FieldDecoder should have head_biases attribute"
-        assert (
-            decoder.head_biases is not None
-        ), "head_biases should not be None when using per-head projections"
-        assert isinstance(
-            decoder.head_biases, nn.ParameterList
-        ), f"head_biases should be ParameterList, got {type(decoder.head_biases)}"
-        assert (
-            len(decoder.head_biases) == 2
-        ), f"Should have 2 head biases, got {len(decoder.head_biases)}"
-
-        # Each bias should be [V]
-        for i, bias in enumerate(decoder.head_biases):
-            assert bias.shape == (
-                100,
-            ), f"head_biases[{i}] should have shape (100,), got {bias.shape}"
-
-        # Should NOT have shared bias
-        assert decoder.bias is None, "bias should be None when using per-head biases"
+        # One bias column per head
+        assert decoder.bias.shape == (100, 2)
 
     def test_per_head_projection_shapes(self):
         """FAILING TEST: Verify each projection is [D, D] linear layer."""
@@ -2051,13 +2026,13 @@ class TestPerHeadProjections:
                 grad_norm > 1e-10
             ), f"head_projections[{i}] gradient vanishing: {grad_norm:.2e}"
 
-        # Each bias should have gradients
-        for i, bias in enumerate(decoder.head_biases):
-            assert bias.grad is not None, f"head_biases[{i}].grad is None"
-            grad_norm = bias.grad.norm().item()
+        # Each head's bias column should have gradients
+        assert decoder.bias.grad is not None
+        for i in range(decoder.bias.shape[1]):
+            grad_norm = decoder.bias.grad[:, i].norm().item()
             assert (
                 grad_norm > 1e-10
-            ), f"head_biases[{i}] gradient vanishing: {grad_norm:.2e}"
+            ), f"bias[:, {i}] gradient vanishing: {grad_norm:.2e}"
 
     def test_per_head_biases_applied_correctly(self):
         """FAILING TEST: Each head should use its own bias vector."""
@@ -2079,8 +2054,8 @@ class TestPerHeadProjections:
 
         # Set distinct bias values for each head
         with torch.no_grad():
-            decoder.head_biases[0].fill_(1.0)
-            decoder.head_biases[1].fill_(2.0)
+            decoder.bias[:, 0].fill_(1.0)
+            decoder.bias[:, 1].fill_(2.0)
 
         # Zero input -> output should be just bias
         x = torch.zeros(2, 5, 64)
@@ -2125,9 +2100,6 @@ class TestPerHeadProjections:
         assert (
             decoder.decoder_proj is not None
         ), "decoder_proj should exist for standard decoding with decoder_projection=True"
-        assert (
-            decoder.head_biases is None
-        ), "head_biases should be None for standard decoding"
 
     def test_per_head_with_bottleneck(self):
         """
@@ -2166,9 +2138,6 @@ class TestPerHeadProjections:
         x = torch.randn(2, 5, 384)
         out = decoder(x)
         assert out.shape == (2, 5, 100, 2)
-
-
-# Made with Bob
 
 
 class TestMVCRouting:
@@ -2303,9 +2272,6 @@ def test_token_value_get_predictions_noncontiguous():
     assert preds.shape == (2, 20)  # argmax over last dim
 
 
-# Made with Bob
-
-
 B, V, K, D = 2, 512, 4, 64  # batch, genes, CLS tokens, hidden dim
 
 
@@ -2411,21 +2377,21 @@ def cls(k=K):
 
 
 def test_output_shape():
-    assert make_decoder().forward(cls()).shape == (B, V, N)
+    assert make_decoder().forward(cls()).shape == (B, 1, V, N)
 
 
 def test_output_shape_n1():
-    assert make_decoder(num_outputs_per_target=1).forward(cls()).shape == (B, V, 1)
+    assert make_decoder(num_outputs_per_target=1).forward(cls()).shape == (B, 1, V)
 
 
 @pytest.mark.parametrize("layers", [1, 2, 3, 4])
 def test_output_shape_layers(layers):
-    assert make_decoder(num_decoder_layers=layers).forward(cls()).shape == (B, V, N)
+    assert make_decoder(num_decoder_layers=layers).forward(cls()).shape == (B, 1, V, N)
 
 
 @pytest.mark.parametrize("k", [1, 4, 8])
 def test_output_shape_k(k):
-    assert make_decoder(num_cls_tokens=k).forward(cls(k)).shape == (B, V, N)
+    assert make_decoder(num_cls_tokens=k).forward(cls(k)).shape == (B, 1, V, N)
 
 
 # ── weight ownership mirrors FieldDecoder ──────────────────────────────────
@@ -2437,12 +2403,13 @@ def test_owns_weight_when_no_embedding_weight():
     assert dec.weight.shape == (V, D)
 
 
-def test_registers_buffer_when_tied():
+def test_tied_weight_not_registered():
     w = nn.Parameter(torch.randn(V, D))
     dec = make_decoder(embedding_weight=w)
-    # buffer, not parameter
-    assert "weight" in dict(dec.named_buffers())
+    # owned by the embedding: neither a parameter nor a buffer of the decoder
+    assert "weight" not in dict(dec.named_buffers())
     assert "weight" not in dict(dec.named_parameters())
+    assert "weight" not in dec.state_dict()
     assert dec.weight is w
 
 
@@ -2461,13 +2428,13 @@ def test_no_extra_vd_parameters():
 
 
 def test_tied_weight_no_vd_parameter():
-    """With tied weight, 'weight' must be a buffer (not a parameter)."""
+    """With tied weight, 'weight' must not be a parameter of the decoder."""
     w = nn.Parameter(torch.randn(V, D))
     dec = make_decoder(embedding_weight=w)
     # Check that 'weight' exists and is [V, D]
     assert hasattr(dec, "weight")
     assert dec.weight.shape == (V, D)
-    # Check that it's NOT a parameter (it's a buffer pointing to external param)
+    # Check that it's NOT a parameter (it is read from the external embedding)
     assert "weight" not in dict(dec.named_parameters())
     # Verify it points to the same tensor
     assert dec.weight is w
@@ -2594,7 +2561,7 @@ def test_bias_initialized_to_zero():
 
 def test_bottleneck_output_shape():
     dec = make_decoder(config=make_config(), bottleneck_dim=32)
-    assert dec(cls()).shape == (B, V, N)
+    assert dec(cls()).shape == (B, 1, V, N)
 
 
 def test_bottleneck_with_tied_weight_wrong_dim_raises():
@@ -2631,9 +2598,6 @@ def test_eval_deterministic2():
 # Deleted: test_perceiver_decoder_weight_decay_groups and
 # test_multihead_attention_params_categorized
 # Reason: Testing get_weight_decay_groups utility function, not decoder behavior
-
-
-# Made with Bob
 
 
 V, B, K, D = 128, 2, 4, 64
@@ -2745,7 +2709,7 @@ def test_tied_weight_shared():
         num_heads=4,
         embedding_weight=gene_weight,
     )
-    # FieldDecoder still holds the tied weight as a buffer
+    # The decoder reads the tied weight from the embedding
     assert dec.weight is gene_weight
 
 
@@ -2795,7 +2759,7 @@ def test_scbase_perceiver_output_shape():
     hidden = torch.randn(B, K + 32, D)
     out = decoder(hidden)
     assert "expressions_wced" in out
-    assert out["expressions_wced"].shape == (B, V, 2)
+    assert out["expressions_wced"].shape == (B, 1, V, 2)
 
 
 def test_scbase_existing_list_routing_unchanged():
@@ -2815,30 +2779,20 @@ def test_scbase_existing_list_routing_unchanged():
 
 
 def test_wced_source_extract_logits_perceiver_shape():
-    """
-    Test that WCEDFieldSource.extract_logits handles Perceiver decoder output.
-
-    Perceiver decoder returns [B, V, N] (no sequence dimension).
-    Standard decoder returns [B, L, V, N] (with sequence dimension).
-
-    WCEDFieldSource must handle both shapes correctly.
-    """
-    # Create WCEDFieldSource
+    """Perceiver output [B, 1, V, N] goes through the same token-0 indexing as FieldDecoder."""
     source = WCEDFieldSource(
         field_name="expressions",
         wced_target="input_genes",
     )
-    source.decoder_output_index = 0  # Extract first output (regression)
+    source.decoder_output_index = 0
 
-    # Test with Perceiver output shape: [B, V, N]
     B, V, N = 2, 512, 2
-    perceiver_logits = {"expressions_wced": torch.randn(B, V, N)}
+    perceiver_logits = {"expressions_wced": torch.randn(B, 1, V, N)}
 
-    # This should NOT raise IndexError
     result = source.extract_logits(perceiver_logits)
 
-    # Expected shape: [B, V] (batch, vocab)
-    assert result.shape == (B, V), f"Expected shape (2, 512), got {result.shape}"
+    assert result.shape == (B, V)
+    assert torch.equal(result, perceiver_logits["expressions_wced"][:, 0, :, 0])
 
 
 def test_wced_source_extract_logits_standard_shape():
@@ -2878,12 +2832,12 @@ def test_wced_source_extract_logits_multi_output_perceiver():
     source.decoder_output_index = 1  # Extract second output (is_zero)
 
     B, V, N = 2, 512, 2
-    perceiver_logits = {"expressions_wced": torch.randn(B, V, N)}
+    perceiver_logits = {"expressions_wced": torch.randn(B, 1, V, N)}
 
     result = source.extract_logits(perceiver_logits)
 
-    # Should extract channel 1 and return [B, V]
     assert result.shape == (B, V)
+    assert torch.equal(result, perceiver_logits["expressions_wced"][:, 0, :, 1])
 
 
 def test_wced_source_extract_logits_no_output_index_perceiver():
@@ -2894,22 +2848,20 @@ def test_wced_source_extract_logits_no_output_index_perceiver():
     )
     source.decoder_output_index = None  # No indexing
 
-    B, V, N = 2, 512, 1
-    perceiver_logits = {"expressions_wced": torch.randn(B, V, N)}
+    B, V = 2, 512
+    perceiver_logits = {"expressions_wced": torch.randn(B, 1, V)}
 
     result = source.extract_logits(perceiver_logits)
 
-    # Should return [B, V, N] (no sequence dim, no output indexing)
-    assert result.shape == (B, V, N)
+    assert result.shape == (B, V)
 
 
 def test_wced_source_concat_batch_tensors_perceiver_shape():
     """
     Test that concat_batch_tensors handles Perceiver decoder output.
 
-    This is the bug fix for the runtime error where concat_batch_tensors
-    was doing v[:, decode_token_index, :] on Perceiver output [B, V, N],
-    which incorrectly indexed into the vocab dimension instead of sequence.
+    Perceiver output carries a length-1 sequence dim, so indexing token 0 must
+    select it rather than the first gene.
     """
     from unittest.mock import MagicMock
 
@@ -2923,10 +2875,9 @@ def test_wced_source_concat_batch_tensors_perceiver_shape():
     source.field = field_mock
     source.label_set = "input_genes"
 
-    # Mock outputs with Perceiver shape: [B, V, N]
     B, V, N = 2, 512, 2
     outputs_mock = MagicMock()
-    outputs_mock.logits = {"expressions_wced": torch.randn(B, V, N)}
+    outputs_mock.logits = {"expressions_wced": torch.randn(B, 1, V, N)}
 
     # Mock batch
     batch = {"labels": {"expressions": {"input_genes": torch.randn(B, V)}}}
@@ -2979,4 +2930,210 @@ def test_wced_source_concat_batch_tensors_standard_shape():
     assert result.shape[1] == V  # Vocab dimension must match
 
 
-# Made with Bob
+# ── checkpoint compatibility, tying robustness, initialization ─────────────
+
+
+def _wced_scbert_config(**kw):
+    genes = config.FieldInfo(
+        "genes",
+        vocab_size=100,
+        decode_modes={"token_scores": {"vocab_field": "genes"}},
+    )
+    expressions = config.FieldInfo(
+        "expressions",
+        vocab_size=10,
+        decode_modes={
+            "wced": {"vocab_field": "genes", "logit_outputs": ["mse", "is_zero_bce"]}
+        },
+    )
+    defaults = {
+        "fields": [genes, expressions],
+        "hidden_size": 32,
+        "num_attention_heads": 2,
+        "num_hidden_layers": 1,
+        "intermediate_size": 64,
+        "label_columns": [],
+    }
+    return config.SCBertConfig(**{**defaults, **kw})
+
+
+def _field_decoders(model):
+    return model.cls.predictions.predictions.decoder.field_decoders
+
+
+def test_untied_wced_loads_nn_linear_checkpoint_exactly():
+    """Released WCED checkpoints store the nn.Linear layout; every output head must survive."""
+    torch.manual_seed(0)
+    hidden, vocab, n_out = 16, 50, 2
+    cfg = config.SCBertConfig(fields=[], hidden_size=hidden, initializer_range=0.02)
+    old = nn.Linear(hidden, vocab * n_out)
+    nn.init.normal_(old.bias)
+    h = torch.randn(3, 5, hidden)
+    expected = old(h).view(3, 5, vocab, n_out)
+
+    dec = FieldDecoder(cfg, vocab, n_out)
+    dec.load_state_dict(old.state_dict())
+
+    torch.testing.assert_close(dec(h), expected)
+
+
+def test_untied_decoder_folds_adapter_checkpoint_exactly():
+    """An untied checkpoint written with an adapter loads into the flat layout unchanged."""
+    torch.manual_seed(0)
+    hidden, vocab, n_out = 16, 50, 2
+    cfg = config.SCBertConfig(fields=[], hidden_size=hidden, initializer_range=0.02)
+    weight = torch.randn(vocab, hidden)
+    adapter = torch.randn(hidden * n_out, hidden)
+    bias = torch.randn(vocab, n_out)
+    h = torch.randn(3, 5, hidden)
+    queries = (h @ adapter.t()).view(3, 5, n_out, hidden)
+    expected = (queries @ weight.t()).swapaxes(-1, -2) + bias
+
+    dec = FieldDecoder(cfg, vocab, n_out)
+    dec.load_state_dict({"weight": weight, "adapter.weight": adapter, "bias": bias})
+
+    torch.testing.assert_close(dec(h), expected)
+
+
+def test_tied_single_output_multi_token_shape():
+    cfg = config.SCBertConfig(fields=[], hidden_size=16, initializer_range=0.02)
+    emb = nn.Embedding(50, 16)
+    dec = FieldDecoder(cfg, 50, 1, embedding_weight=emb, num_decode_tokens=3)
+    assert dec.forward_from_indices(torch.randn(4, 6, 16), [0, 1, 2]).shape == (4, 50)
+
+
+def test_tie_survives_dtype_and_device_moves():
+    from bmfm_targets.models.predictive.scbert.modeling_scbert import (
+        SCBertForMultiTaskModeling,
+    )
+
+    model = SCBertForMultiTaskModeling(_wced_scbert_config(tie_word_embeddings=True))
+    model = model.double()
+    emb = model.scbert.embeddings.genes_embeddings.weight
+    assert _field_decoders(model)["genes_token_scores"].weight is emb
+    assert emb.dtype == torch.float64
+
+
+def test_wced_ties_to_vocab_field_embedding():
+    """WCED decodes the vocab_field's vocabulary, so that is the embedding it ties to."""
+    from bmfm_targets.models.predictive.scbert.modeling_scbert import (
+        SCBertForMultiTaskModeling,
+    )
+
+    model = SCBertForMultiTaskModeling(_wced_scbert_config(tie_word_embeddings=True))
+    genes = model.scbert.embeddings.genes_embeddings.weight
+    decoders = _field_decoders(model)
+    assert decoders["expressions_wced"].weight is genes
+    assert decoders["genes_token_scores"].weight is genes
+
+
+def test_regression_decoder_is_never_tied():
+    cfg = config.SCBertConfig(fields=[], hidden_size=16, tie_word_embeddings=True)
+    field = config.FieldInfo(
+        "expressions", vocab_size=10, decode_modes={"regression": {}}
+    )
+    cfg.fields = [field]
+    decoder = SCBaseFieldDecoder(cfg, embeddings={"expressions": nn.Embedding(10, 16)})
+    regression = decoder.field_decoders["expressions_regression"]
+    assert not regression.is_tied
+    assert regression(torch.randn(2, 4, 16)).shape == (2, 4, 1)
+
+
+@pytest.mark.parametrize("tie", [False, True])
+def test_from_pretrained_roundtrip_keeps_tie_and_outputs(tmp_path, tie):
+    from bmfm_targets.models.predictive.scbert.modeling_scbert import (
+        SCBertForMultiTaskModeling,
+    )
+
+    torch.manual_seed(0)
+    model = SCBertForMultiTaskModeling(_wced_scbert_config(tie_word_embeddings=tie))
+    model.save_pretrained(tmp_path)
+    loaded = SCBertForMultiTaskModeling.from_pretrained(tmp_path)
+
+    for name, value in model.state_dict().items():
+        torch.testing.assert_close(loaded.state_dict()[name], value, msg=name)
+    if tie:
+        genes = loaded.scbert.embeddings.genes_embeddings.weight
+        assert _field_decoders(loaded)["genes_token_scores"].weight is genes
+        assert _field_decoders(loaded)["expressions_wced"].weight is genes
+
+
+def test_from_pretrained_initializes_missing_decoder_weights(tmp_path):
+    """Transformers 5 builds on the meta device; decoders must be re-initialized, not left empty."""
+    from safetensors.torch import load_file, save_file
+
+    from bmfm_targets.models.predictive.scbert.modeling_scbert import (
+        SCBertForMultiTaskModeling,
+    )
+
+    SCBertForMultiTaskModeling(_wced_scbert_config()).save_pretrained(tmp_path)
+    (path,) = tmp_path.glob("*.safetensors")
+    state = load_file(path)
+    dropped = [k for k in state if "field_decoders" in k]
+    save_file(
+        {k: v for k, v in state.items() if k not in dropped}, path, {"format": "pt"}
+    )
+
+    params = dict(
+        SCBertForMultiTaskModeling.from_pretrained(tmp_path).named_parameters()
+    )
+    for name in dropped:
+        assert torch.isfinite(params[name]).all(), name
+        if name.endswith("bias"):
+            assert torch.count_nonzero(params[name]) == 0, name
+        else:
+            assert 0 < params[name].std() < 0.1, name
+
+
+def test_decoder_projection_identity_init_survives_post_init():
+    from bmfm_targets.models.predictive.scbert.modeling_scbert import (
+        SCBertForMultiTaskModeling,
+    )
+
+    model = SCBertForMultiTaskModeling(
+        _wced_scbert_config(tie_word_embeddings=True, decoder_projection=True)
+    )
+    decoders = _field_decoders(model)
+    proj = decoders["genes_token_scores"].decoder_proj.weight
+    assert (proj - torch.eye(32)).abs().max() < 0.2
+    for head in decoders["expressions_wced"].head_projections:
+        assert (head.weight - torch.eye(32)).abs().max() < 0.2
+
+
+def test_weight_decay_groups_for_new_decoders():
+    from bmfm_targets.training.modules.base import get_weight_decay_groups
+
+    model = nn.ModuleDict(
+        {
+            "perceiver": make_decoder(),
+            "per_head": FieldDecoder(
+                make_config3(decoder_projection=True),
+                V,
+                2,
+                embedding_weight=nn.Embedding(V, D),
+            ),
+        }
+    )
+    decay, no_decay = get_weight_decay_groups(0.1, model)
+    decayed = {id(p) for p in decay["params"]}
+    not_decayed = {id(p) for p in no_decay["params"]}
+    perceiver = model["perceiver"]
+    assert id(perceiver.weight) in decayed
+    assert id(perceiver.layers[0].W_K.weight) in decayed
+    assert id(perceiver.layers[0].norm_kv.weight) in not_decayed
+    assert id(perceiver.bias) in not_decayed
+    assert id(model["per_head"].bias) in not_decayed
+    assert all(id(h.weight) in decayed for h in model["per_head"].head_projections)
+
+
+def test_per_head_bias_list_checkpoint_loads():
+    """Per-head checkpoints stored one bias per head; they load as the [V, N] bias columns."""
+    dec = FieldDecoder(
+        make_config3(decoder_projection=True), V, 2, embedding_weight=nn.Embedding(V, D)
+    )
+    state = {k: v for k, v in dec.state_dict().items() if k != "bias"}
+    state["head_biases.0"] = torch.full((V,), 1.0)
+    state["head_biases.1"] = torch.full((V,), 2.0)
+    dec.load_state_dict(state)
+    assert torch.equal(dec.bias[:, 0], torch.full((V,), 1.0))
+    assert torch.equal(dec.bias[:, 1], torch.full((V,), 2.0))

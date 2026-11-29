@@ -222,63 +222,26 @@ class WCEDFieldSource(FieldSource):
                 objective_name, self.field
             )
 
-    def _extract_decode_token(self, tensor: torch.Tensor) -> torch.Tensor:
-        """
-        Extract decode_token_index from tensor if it has a sequence dimension.
-
-        Helper for handling both decoder shapes:
-        - Standard decoder: [B, L, V, ...] - extract token at decode_token_index
-        - Perceiver decoder: [B, V, ...] - use as-is (no sequence dim)
-
-        Detection: After decoder_output_index extraction in extract_logits:
-        - Standard decoder: [B, L, V] (3D) - has sequence, extract token
-        - Perceiver decoder: [B, V] (2D) - no sequence, use as-is
-
-        For concat_batch_tensors (before output indexing):
-        - Standard decoder: [B, L, V, N] (4D) - has sequence, extract token
-        - Perceiver decoder: [B, V, N] (3D) - no sequence, use as-is
-        """
-        if tensor.ndim == 4:
-            # Standard decoder with outputs: [B, L, V, N] -> [B, V, N]
-            return tensor[:, self.decode_token_index, :, :]
-        elif tensor.ndim == 3:
-            # Could be either:
-            # - Standard decoder after output indexing: [B, L, V] -> [B, V]
-            # - Perceiver decoder with outputs: [B, V, N] -> keep as-is
-            # Check if middle dimension looks like sequence length (< vocab size)
-            if tensor.shape[1] < tensor.shape[2]:
-                # [B, L, V] where L < V - extract token
-                return tensor[:, self.decode_token_index, :]
-            # else: [B, V, N] - Perceiver output, keep as-is
-        # 2D tensor [B, V] - already correct
-        return tensor
-
     def extract_logits(self, logits: dict[str, torch.Tensor]) -> torch.Tensor:
         """
         Extract WCED logits with proper indexing.
 
-        WCED logits can have two shapes:
-        - Standard decoder: [batch, num_tokens, vocab_size, num_outputs]
-        - Perceiver decoder: [batch, vocab_size, num_outputs] (no sequence dim)
-
+        WCED logits have shape: [batch, num_tokens, num_outputs, vocab_size]
         We need to:
         1. Extract the WCED decoder output
         2. Select the specific output index if multiple outputs exist
-        3. Select the decode_token_index (only for standard decoder with sequence dim)
+        3. Select the decode_token_index (always 0)
         """
         result = logits[self.decoder_key]
 
         # Handle multi-output WCED (e.g., separate outputs for mse and is_zero)
         if self.decoder_output_index is not None:
             result = result[..., self.decoder_output_index]
-            # After indexing: standard [B, L, V, N] -> [B, L, V] (3D, extract token)
-            #                 Perceiver [B, V, N] -> [B, V] (2D, already correct)
-            if result.ndim == 3:
-                return result[:, self.decode_token_index, :]
-            return result
 
-        # No output indexing - use shape-aware helper
-        return self._extract_decode_token(result)
+        # Extract the specific token (always index 0 for WCED)
+        result = result[:, self.decode_token_index, :]
+
+        return result
 
     def extract_labels(self, labels: dict[str, torch.Tensor]) -> torch.Tensor:
         """
@@ -303,9 +266,9 @@ class WCEDFieldSource(FieldSource):
             concat_wced_field_loss_batch_tensors,
         )
 
-        # WCED field loss - extract logits using shape-aware helper
+        # WCED field loss - extract logits at decode_token_index
         logits_to_record = {
-            k: self._extract_decode_token(v)
+            k: v[:, self.decode_token_index, :]
             for k, v in outputs.logits.items()
             if k == self.decoder_key
         }

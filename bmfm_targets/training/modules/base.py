@@ -1077,11 +1077,9 @@ def get_weight_decay_groups(weight_decay, model):
             PerceiverWCEDDecoder,
         )
 
-        whitelist_weight_modules = (
-            torch.nn.Linear,
-            FieldDecoder,
-            PerceiverWCEDDecoder,
-        )
+        whitelist_weight_modules = (torch.nn.Linear,)
+        # Matched on their own `weight` only: the Perceiver also contains LayerNorms
+        decoder_weight_modules = (FieldDecoder, PerceiverWCEDDecoder)
         blacklist_weight_modules = (
             torch.nn.LayerNorm,
             torch.nn.Embedding,
@@ -1114,6 +1112,8 @@ def get_weight_decay_groups(weight_decay, model):
                     no_decay.add(fpn)
                 elif pn.endswith("weight") and isinstance(m, whitelist_weight_modules):
                     # weights of whitelist modules will be weight decayed
+                    decay.add(fpn)
+                elif pn == "weight" and isinstance(m, decoder_weight_modules):
                     decay.add(fpn)
 
         # validate that we considered every parameter
