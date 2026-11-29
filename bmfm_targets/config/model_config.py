@@ -148,7 +148,7 @@ class SCBertConfig(SCModelConfigBase):
         attention: str | None = None,
         attention_kwargs: dict | None = None,
         prediction_head_type: str = "standard",
-        tie_word_embeddings: bool = False,
+        tie_decoder_weights: bool = False,
         detach_decoder_gradients: bool = False,
         decoder_projection: bool = False,
         **kwargs,
@@ -208,7 +208,7 @@ class SCBertConfig(SCModelConfigBase):
         self.max_position_embeddings = max_position_embeddings
         self.position_embedding_type = position_embedding_type
         self.prediction_head_type = prediction_head_type
-        self.tie_word_embeddings = tie_word_embeddings
+        self.tie_decoder_weights = tie_decoder_weights
         self.detach_decoder_gradients = detach_decoder_gradients
         self.decoder_projection = decoder_projection
 

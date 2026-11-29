@@ -28,13 +28,14 @@ def extract_field_embeddings(
     Args:
     ----
         embeddings_module: Module containing field-specific embedding layers
-        config: Model config with fields and tie_word_embeddings flag
+        config: Model config with fields and tie_decoder_weights flag
 
     Returns:
     -------
         Dict mapping field names to their nn.Embedding, or None if tying disabled
     """
-    if not getattr(config, "tie_word_embeddings", False):
+    # Not transformers' tie_word_embeddings: released checkpoints pickle that as True
+    if not getattr(config, "tie_decoder_weights", False):
         return None
 
     embeddings = {}
@@ -1179,7 +1180,7 @@ class SCBaseFieldDecoder(nn.Module):
         self.decoder_sources = {}  # Track decode_from for each decoder
 
         # Determine if we should tie weights
-        should_tie = getattr(config, "tie_word_embeddings", False)
+        should_tie = getattr(config, "tie_decoder_weights", False)
 
         for field in filter(lambda f: f.is_decode, self.config.fields):
             for decode_mode, decoder_kwargs in field.decode_modes.items():

@@ -95,7 +95,7 @@ class TestWeightTying:
             "genes", vocab_size=10, decode_modes={"token_scores": {}}
         )
         cfg = config.SCBertConfig(
-            fields=[field], tie_word_embeddings=True, hidden_size=32  # The trigger
+            fields=[field], tie_decoder_weights=True, hidden_size=32  # The trigger
         )
 
         # Mock Embeddings Dict
@@ -110,7 +110,7 @@ class TestWeightTying:
 
     def test_wced_adapter_creation(self):
         """WCED mode creates adapter if tying is enabled."""
-        cfg = config.SCBertConfig(fields=[], tie_word_embeddings=True, hidden_size=32)
+        cfg = config.SCBertConfig(fields=[], tie_decoder_weights=True, hidden_size=32)
 
         # WCED with 3 outputs
         decoder = FieldDecoder(
@@ -357,7 +357,7 @@ class TestEmbeddingInjection:
         cfg = config.SCBertConfig(
             fields=[field],
             hidden_size=384,
-            tie_word_embeddings=True,
+            tie_decoder_weights=True,
             initializer_range=0.02,
             label_columns=[],  # Empty list for multitask head
         )
@@ -386,7 +386,7 @@ class TestEmbeddingInjection:
         cfg = LlamaForMultiTaskConfig(
             fields=[field],
             hidden_size=384,
-            tie_word_embeddings=True,
+            tie_decoder_weights=True,
             initializer_range=0.02,
             num_hidden_layers=2,
             num_attention_heads=4,
@@ -418,7 +418,7 @@ class TestEmbeddingInjection:
         cfg = config.SCBertConfig(
             fields=[field],
             hidden_size=384,
-            tie_word_embeddings=True,
+            tie_decoder_weights=True,
             initializer_range=0.02,
             label_columns=[],
         )
@@ -450,7 +450,7 @@ class TestEmbeddingInjection:
         assert torch.allclose(embedding_weight.grad, decoder_weight.grad)
 
     def test_untied_weights_independent(self):
-        """When tie_word_embeddings=False, weights are independent."""
+        """When tie_decoder_weights=False, weights are independent."""
         from bmfm_targets.models.predictive.scbert.modeling_scbert import (
             SCBertForMultiTaskModeling,
         )
@@ -463,7 +463,7 @@ class TestEmbeddingInjection:
         cfg = config.SCBertConfig(
             fields=[field],
             hidden_size=384,
-            tie_word_embeddings=False,  # Explicitly disable tying
+            tie_decoder_weights=False,  # Explicitly disable tying
             initializer_range=0.02,
             label_columns=[],
         )
@@ -881,7 +881,7 @@ class TestBilinearProjection:
             hidden_size=64,
             initializer_range=0.02,
             decoder_projection=True,
-            tie_word_embeddings=False,
+            tie_decoder_weights=False,
         )
 
         # No embedding_weight passed → independent decoder
@@ -1036,7 +1036,7 @@ class TestBilinearProjection:
             hidden_size=64,
             initializer_range=0.02,
             decoder_projection=True,
-            tie_word_embeddings=True,
+            tie_decoder_weights=True,
         )
         shared_w = nn.Parameter(torch.randn(100, 64))
 
@@ -1074,7 +1074,7 @@ class TestBilinearProjection:
             initializer_range=0.02,
             decoder_projection=True,
             detach_decoder_gradients=True,
-            tie_word_embeddings=True,
+            tie_decoder_weights=True,
         )
         shared_w = nn.Parameter(torch.randn(100, 192))  # bottleneck-sized embedding
 
@@ -1153,7 +1153,7 @@ class TestBilinearProjection:
             fields=[field],
             hidden_size=64,
             initializer_range=0.02,
-            tie_word_embeddings=True,
+            tie_decoder_weights=True,
             decoder_projection=True,
         )
 
@@ -1200,7 +1200,7 @@ class TestBilinearProjection:
         cfg = config.SCBertConfig(
             fields=[field],
             hidden_size=384,
-            tie_word_embeddings=True,
+            tie_decoder_weights=True,
             decoder_projection=True,
             detach_decoder_gradients=True,
             initializer_range=0.02,
@@ -1244,7 +1244,7 @@ class TestProjectionActuallyUpdates:
             initializer_range=0.02,
             decoder_projection=True,
             detach_decoder_gradients=True,
-            tie_word_embeddings=True,
+            tie_decoder_weights=True,
         )
         shared_w = nn.Parameter(torch.randn(100, 64))
         decoder = FieldDecoder(cfg, output_size=100, embedding_weight=shared_w)
@@ -1289,7 +1289,7 @@ class TestWCEDBiasShape1:
             initializer_range=0.02,
             decoder_projection=True,
             detach_decoder_gradients=True,
-            tie_word_embeddings=True,
+            tie_decoder_weights=True,
         )
         shared_w = nn.Parameter(torch.randn(100, 64))
         decoder = FieldDecoder(cfg, output_size=100, embedding_weight=shared_w)
@@ -1335,7 +1335,7 @@ class TestWCEDBiasShape1:
             initializer_range=0.02,
             decoder_projection=True,
             detach_decoder_gradients=True,
-            tie_word_embeddings=True,
+            tie_decoder_weights=True,
         )
         shared_w = nn.Parameter(torch.randn(100, 64))
         decoder = FieldDecoder(cfg, output_size=100, embedding_weight=shared_w)
@@ -1371,7 +1371,7 @@ class TestWCEDBiasShape1:
             initializer_range=0.02,
             decoder_projection=True,
             detach_decoder_gradients=True,
-            tie_word_embeddings=True,
+            tie_decoder_weights=True,
         )
         shared_w = nn.Parameter(torch.randn(100, 64))
         decoder = FieldDecoder(cfg, output_size=100, embedding_weight=shared_w)
@@ -1424,7 +1424,7 @@ class TestWCEDBiasShape2:
             initializer_range=0.02,
             decoder_projection=True,
             detach_decoder_gradients=True,
-            tie_word_embeddings=True,
+            tie_decoder_weights=True,
         )
         shared_w = nn.Parameter(torch.randn(100, 64))
         decoder = FieldDecoder(
@@ -1485,7 +1485,7 @@ class TestWCEDBiasShape2:
             initializer_range=0.02,
             decoder_projection=True,
             detach_decoder_gradients=True,
-            tie_word_embeddings=True,
+            tie_decoder_weights=True,
         )
         shared_w = nn.Parameter(torch.randn(100, 64))
         decoder = FieldDecoder(cfg, output_size=100, embedding_weight=shared_w)
@@ -1528,7 +1528,7 @@ class TestWCEDBiasShape2:
                 initializer_range=0.02,
                 decoder_projection=use_proj,
                 detach_decoder_gradients=True,
-                tie_word_embeddings=True,
+                tie_decoder_weights=True,
             )
             shared_w = nn.Parameter(torch.randn(100, 64))
             # Fix the embedding so comparison is fair
@@ -1591,7 +1591,7 @@ class TestWCEDBiasShape3:
         num_hidden_layers=2,
         num_attention_heads=2,
         initializer_range=0.02,
-        tie_word_embeddings=True,
+        tie_decoder_weights=True,
         decoder_projection=True,
         detach_decoder_gradients=True,
         label_columns=[],
@@ -1650,7 +1650,7 @@ class TestProjectionWCEDSpecific:
             initializer_range=0.02,
             decoder_projection=True,
             detach_decoder_gradients=True,
-            tie_word_embeddings=True,
+            tie_decoder_weights=True,
         )
         fake_embeddings = {"expressions": nn.Parameter(torch.randn(100, 64))}
 
@@ -1712,7 +1712,7 @@ class TestProjectionWCEDSpecific:
             initializer_range=0.02,
             decoder_projection=True,
             detach_decoder_gradients=True,
-            tie_word_embeddings=True,
+            tie_decoder_weights=True,
         )
         # Embedding must match bottleneck dim when using tied weights + bottleneck
         fake_embeddings = {"expressions": nn.Parameter(torch.randn(100, 32))}
@@ -1853,7 +1853,7 @@ class TestPerHeadProjections:
             initializer_range=0.02,
             decoder_projection=True,
             detach_decoder_gradients=True,
-            tie_word_embeddings=True,
+            tie_decoder_weights=True,
         )
         shared_w = nn.Parameter(torch.randn(100, 64))
         decoder = FieldDecoder(
@@ -1895,7 +1895,7 @@ class TestPerHeadProjections:
             initializer_range=0.02,
             decoder_projection=True,
             detach_decoder_gradients=True,
-            tie_word_embeddings=True,
+            tie_decoder_weights=True,
         )
         shared_w = nn.Parameter(torch.randn(100, 64))
         decoder = FieldDecoder(
@@ -1916,7 +1916,7 @@ class TestPerHeadProjections:
             initializer_range=0.02,
             decoder_projection=True,
             detach_decoder_gradients=True,
-            tie_word_embeddings=True,
+            tie_decoder_weights=True,
         )
         shared_w = nn.Parameter(torch.randn(100, 64))
         decoder = FieldDecoder(
@@ -1948,7 +1948,7 @@ class TestPerHeadProjections:
             initializer_range=0.02,
             decoder_projection=True,
             detach_decoder_gradients=True,
-            tie_word_embeddings=True,
+            tie_decoder_weights=True,
         )
         shared_w = nn.Parameter(torch.randn(100, 64))
         decoder = FieldDecoder(
@@ -1973,7 +1973,7 @@ class TestPerHeadProjections:
             initializer_range=0.02,
             decoder_projection=True,
             detach_decoder_gradients=True,
-            tie_word_embeddings=True,
+            tie_decoder_weights=True,
         )
         shared_w = nn.Parameter(torch.randn(100, 64))
         decoder = FieldDecoder(
@@ -2001,7 +2001,7 @@ class TestPerHeadProjections:
             initializer_range=0.02,
             decoder_projection=True,
             detach_decoder_gradients=True,
-            tie_word_embeddings=True,
+            tie_decoder_weights=True,
         )
         shared_w = nn.Parameter(torch.randn(100, 64))
         decoder = FieldDecoder(
@@ -2042,7 +2042,7 @@ class TestPerHeadProjections:
             initializer_range=0.02,
             decoder_projection=True,
             detach_decoder_gradients=True,
-            tie_word_embeddings=True,
+            tie_decoder_weights=True,
         )
         shared_w = nn.Parameter(torch.randn(100, 64))
         decoder = FieldDecoder(
@@ -2083,7 +2083,7 @@ class TestPerHeadProjections:
             initializer_range=0.02,
             decoder_projection=True,
             detach_decoder_gradients=True,
-            tie_word_embeddings=True,
+            tie_decoder_weights=True,
         )
         shared_w = nn.Parameter(torch.randn(100, 64))
         decoder = FieldDecoder(
@@ -2112,7 +2112,7 @@ class TestPerHeadProjections:
             initializer_range=0.02,
             decoder_projection=True,
             detach_decoder_gradients=True,
-            tie_word_embeddings=True,
+            tie_decoder_weights=True,
         )
         # Embedding in bottleneck space
         shared_w = nn.Parameter(torch.randn(100, 128))
@@ -2609,7 +2609,7 @@ def make_config3(**ov):
     cfg.layer_norm_eps = 1e-12
     cfg.hidden_act = "gelu"
     cfg.initializer_range = 0.02
-    cfg.tie_word_embeddings = False
+    cfg.tie_decoder_weights = False
     cfg.detach_decoder_gradients = False
     cfg.decoder_projection = False
     cfg.hidden_dropout_prob = 0.0
@@ -2697,7 +2697,7 @@ def test_tied_weight_shared():
     """Tied weight is shared with FieldDecoder inside PerceiverWCEDDecoder."""
     gene_weight = nn.Parameter(torch.randn(V, D))
     dec = make_field_decoder(
-        make_config3(tie_word_embeddings=True),
+        make_config3(tie_decoder_weights=True),
         "expressions",
         "wced",
         output_dim=V,
@@ -2746,7 +2746,7 @@ def make_perceiver_field_cfg(tied=False):
         }
     }
 
-    cfg = make_config3(tie_word_embeddings=tied)
+    cfg = make_config3(tie_decoder_weights=tied)
     cfg.fields = [gene_field, expr_field]
     cfg.label_columns = None
     return cfg
@@ -3007,7 +3007,7 @@ def test_tie_survives_dtype_and_device_moves():
         SCBertForMultiTaskModeling,
     )
 
-    model = SCBertForMultiTaskModeling(_wced_scbert_config(tie_word_embeddings=True))
+    model = SCBertForMultiTaskModeling(_wced_scbert_config(tie_decoder_weights=True))
     model = model.double()
     emb = model.scbert.embeddings.genes_embeddings.weight
     assert _field_decoders(model)["genes_token_scores"].weight is emb
@@ -3020,7 +3020,7 @@ def test_wced_ties_to_vocab_field_embedding():
         SCBertForMultiTaskModeling,
     )
 
-    model = SCBertForMultiTaskModeling(_wced_scbert_config(tie_word_embeddings=True))
+    model = SCBertForMultiTaskModeling(_wced_scbert_config(tie_decoder_weights=True))
     genes = model.scbert.embeddings.genes_embeddings.weight
     decoders = _field_decoders(model)
     assert decoders["expressions_wced"].weight is genes
@@ -3028,7 +3028,7 @@ def test_wced_ties_to_vocab_field_embedding():
 
 
 def test_regression_decoder_is_never_tied():
-    cfg = config.SCBertConfig(fields=[], hidden_size=16, tie_word_embeddings=True)
+    cfg = config.SCBertConfig(fields=[], hidden_size=16, tie_decoder_weights=True)
     field = config.FieldInfo(
         "expressions", vocab_size=10, decode_modes={"regression": {}}
     )
@@ -3046,7 +3046,7 @@ def test_from_pretrained_roundtrip_keeps_tie_and_outputs(tmp_path, tie):
     )
 
     torch.manual_seed(0)
-    model = SCBertForMultiTaskModeling(_wced_scbert_config(tie_word_embeddings=tie))
+    model = SCBertForMultiTaskModeling(_wced_scbert_config(tie_decoder_weights=tie))
     model.save_pretrained(tmp_path)
     loaded = SCBertForMultiTaskModeling.from_pretrained(tmp_path)
 
@@ -3091,7 +3091,7 @@ def test_decoder_projection_identity_init_survives_post_init():
     )
 
     model = SCBertForMultiTaskModeling(
-        _wced_scbert_config(tie_word_embeddings=True, decoder_projection=True)
+        _wced_scbert_config(tie_decoder_weights=True, decoder_projection=True)
     )
     decoders = _field_decoders(model)
     proj = decoders["genes_token_scores"].decoder_proj.weight
@@ -3137,3 +3137,17 @@ def test_per_head_bias_list_checkpoint_loads():
     dec.load_state_dict(state)
     assert torch.equal(dec.bias[:, 0], torch.full((V,), 1.0))
     assert torch.equal(dec.bias[:, 1], torch.full((V,), 2.0))
+
+
+def test_stale_transformers_tie_flag_does_not_tie_decoders():
+    """Released checkpoints pickle transformers' default tie_word_embeddings=True; it must stay inert."""
+    from bmfm_targets.models.predictive.scbert.modeling_scbert import (
+        SCBertForMultiTaskModeling,
+    )
+
+    cfg = _wced_scbert_config()
+    cfg.tie_word_embeddings = True
+    decoders = _field_decoders(SCBertForMultiTaskModeling(cfg))
+    assert not decoders["genes_token_scores"].is_tied
+    assert not decoders["expressions_wced"].is_tied
+    assert decoders["expressions_wced"].weight.shape == (100 * 2, 32)
