@@ -31,6 +31,7 @@ from bmfm_targets.models.predictive.layers import (
     SCPooler,
     SCSelfOutput,
     SCSequenceLabelingHead,
+    extract_field_embeddings,
 )
 from bmfm_targets.training.serialization import prepare_model_dict_from_checkpoint
 
@@ -900,7 +901,11 @@ class SCBertForMultiTaskModeling(SCBertPreTrainedModel):
 
         self.dropout = nn.Dropout(config.classifier_dropout)
         self.scbert = SCBertModel(config)
-        self.cls = SCMultiTaskHead(config)
+
+        # Extract embeddings for weight tying if enabled
+        embeddings = extract_field_embeddings(self.scbert.embeddings, config)
+
+        self.cls = SCMultiTaskHead(config, embeddings=embeddings)
         # Initialize weights and apply final processing
         self.post_init()
         if self.config.checkpoint:

@@ -24,12 +24,16 @@ class LlamaForMaskedLMConfig(LlamaConfig):
         hidden_act="gelu",
         layer_norm_eps: float = 1e-12,
         num_memory_tokens: int = 0,
+        tie_word_embeddings: bool = False,
+        initializer_range: float = 0.02,
         **kwargs,
     ):
-        super().__init__(**kwargs)
+        # Pass tie_word_embeddings to parent to override HF default (True)
+        super().__init__(tie_word_embeddings=tie_word_embeddings, **kwargs)
         self.hidden_act = hidden_act
         self.layer_norm_eps = layer_norm_eps
         self.num_memory_tokens = num_memory_tokens
+        self.initializer_range = initializer_range
         from bmfm_targets.models.predictive.llama.model import (
             LlamaForMaskedLMModel,
         )
@@ -44,11 +48,21 @@ class LlamaForMultiTaskConfig(LlamaWithPoolingHeadConfig):
         self,
         hidden_act="gelu",
         layer_norm_eps: float = 1e-12,
+        prediction_head_type: str = "standard",
+        tie_word_embeddings: bool = False,
+        detach_decoder_gradients: bool = False,
+        decoder_projection: bool = False,
+        initializer_range: float = 0.02,
         **kwargs,
     ):
-        super().__init__(**kwargs)
+        # Pass tie_word_embeddings to parent to override HF default (True)
+        super().__init__(tie_word_embeddings=tie_word_embeddings, **kwargs)
         self.hidden_act = hidden_act
         self.layer_norm_eps = layer_norm_eps
+        self.prediction_head_type = prediction_head_type
+        self.detach_decoder_gradients = detach_decoder_gradients
+        self.decoder_projection = decoder_projection
+        self.initializer_range = initializer_range
 
 
 class LlamaForSequenceClassification(LlamaWithPoolingHeadConfig):

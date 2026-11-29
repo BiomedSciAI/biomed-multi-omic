@@ -251,7 +251,7 @@ class Objective(ABC):
         output_size = getattr(self, "output_size", None)
         if output_size is not None and output_size > 1:
             # Multiclass classification: reshape to (batch, classes)
-            return (logits.view(-1, output_size), labels.to(torch.int64).view(-1))
+            return (logits.reshape(-1, output_size), labels.to(torch.int64).reshape(-1))
         else:
             # Regression or binary: predictions and labels same shape
             return (logits, labels.to(logits.dtype))

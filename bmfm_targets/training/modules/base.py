@@ -266,7 +266,7 @@ class BaseTrainingModule(pl.LightningModule):
         predictions = calculate_predictions(self.loss_tasks, outputs.logits)
         for metric_key, task_outputs, task_labels in metric_inputs:
             if metric_key in duplicated_metric_keys:
-                task_outputs = predictions[metric_key].view(task_labels.shape)
+                task_outputs = predictions[metric_key].reshape(task_labels.shape)
                 if metric_key in model_outputs:
                     continue
             # ignore -100 labels explicitly when dealing with PCC-type outputs
@@ -426,6 +426,11 @@ class BaseTrainingModule(pl.LightningModule):
             self.log_metrics(
                 step_metrics, split="train", batch_size=batch_size, suffix="_step"
             )
+
+            # Diagnostic logging for decoder projection (every 1000 steps)
+            if batch_idx % 1000 == 0:
+                self._log_decoder_projection_diagnostics()
+
         if loss != 0.0:
             return loss
         else:
@@ -787,6 +792,44 @@ class BaseTrainingModule(pl.LightningModule):
             )
         plt.close(fig)
 
+    def _log_decoder_projection_diagnostics(self):
+        """
+        Log diagnostic metrics for decoder projection learning.
+
+        Tracks:
+        - Gradient norm: confirms gradients are flowing
+        - Distance from identity: confirms projection is learning
+        """
+        for name, module in self.model.named_modules():
+            if hasattr(module, "decoder_proj") and module.decoder_proj is not None:
+                proj = module.decoder_proj
+
+                # Gradient norm (confirms learning signal)
+                if proj.weight.grad is not None:
+                    grad_norm = proj.weight.grad.norm().item()
+                    self.log(
+                        f"decoder_proj/{name}/grad_norm",
+                        grad_norm,
+                        on_step=True,
+                        on_epoch=False,
+                        sync_dist=True,
+                    )
+
+                # Distance from identity (confirms movement)
+                identity = torch.eye(
+                    proj.weight.shape[0],
+                    device=proj.weight.device,
+                    dtype=proj.weight.dtype,
+                )
+                distance = (proj.weight - identity).norm().item()
+                self.log(
+                    f"decoder_proj/{name}/distance_from_identity",
+                    distance,
+                    on_step=True,
+                    on_epoch=False,
+                    sync_dist=True,
+                )
+
     def configure_optimizers(self):
         optimizer_grouped_parameters = get_weight_decay_groups(
             self.trainer_config.weight_decay, self.model
@@ -1028,7 +1071,17 @@ def get_weight_decay_groups(weight_decay, model):
     if weight_decay is not None:
         decay = set()
         no_decay = set()
-        whitelist_weight_modules = (torch.nn.Linear,)
+        # Import here to avoid circular dependency
+        from bmfm_targets.models.predictive.layers import (
+            FieldDecoder,
+            PerceiverWCEDDecoder,
+        )
+
+        whitelist_weight_modules = (
+            torch.nn.Linear,
+            FieldDecoder,
+            PerceiverWCEDDecoder,
+        )
         blacklist_weight_modules = (
             torch.nn.LayerNorm,
             torch.nn.Embedding,
@@ -1040,6 +1093,11 @@ def get_weight_decay_groups(weight_decay, model):
                 # random note: because named_modules and named_parameters are recursive
                 # we will see the same tensors p many many times. but doing it this way
                 # allows us to know which parent module any tensor p belongs to...
+
+                # Skip if already categorized (avoids double-counting in recursive traversal)
+                if fpn in decay or fpn in no_decay:
+                    continue
+
                 if (
                     pn.endswith("bias")
                     or pn.endswith("basis")
@@ -1048,14 +1106,15 @@ def get_weight_decay_groups(weight_decay, model):
                 ):
                     # all biases will not be decayed
                     no_decay.add(fpn)
-                if "lora_magnitude_vector" in pn:
+                elif "lora_magnitude_vector" in pn:
+                    no_decay.add(fpn)
+                elif pn.endswith("weight") and isinstance(m, blacklist_weight_modules):
+                    # weights of blacklist modules will NOT be weight decayed
+                    # Check blacklist BEFORE whitelist to give blacklist precedence
                     no_decay.add(fpn)
                 elif pn.endswith("weight") and isinstance(m, whitelist_weight_modules):
                     # weights of whitelist modules will be weight decayed
                     decay.add(fpn)
-                elif pn.endswith("weight") and isinstance(m, blacklist_weight_modules):
-                    # weights of blacklist modules will NOT be weight decayed
-                    no_decay.add(fpn)
 
         # validate that we considered every parameter
         param_dict = dict(model.named_parameters())

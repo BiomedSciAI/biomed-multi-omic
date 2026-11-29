@@ -237,6 +237,96 @@ def test_different_pooling_choices_respected(gene2vec_fields, sciplex3_label_col
             )
 
 
+def test_llama_pooling_choices_respected(gene2vec_fields, sciplex3_label_columns):
+    """
+    Test that LlamaForMultiTaskModel respects pooling_method choices.
+
+    This verifies the fix for hidden_states being returned as a list instead of
+    a single tensor, which broke get_embeddings_from_outputs().
+    """
+    from bmfm_targets.models.predictive.llama import LlamaForMultiTaskConfig
+
+    test_size = 10
+    dm = SciPlex3DataModule(
+        dataset_kwargs={
+            "data_dir": helpers.SciPlex3Paths.root,
+            "split_column": "split_random",
+        },
+        limit_dataset_samples=test_size,
+        fields=gene2vec_fields,
+        label_columns=sciplex3_label_columns,
+        tokenizer=load_tokenizer("gene2vec"),
+        batch_size=10,
+        max_length=64,
+    )
+    dm.setup("predict")
+    helpers.update_label_columns(dm.label_columns, dm.label_dict)
+    trainer_config = config.TrainerConfig(
+        losses=[LossTask.from_label("cell_type", objective=CrossEntropyObjective())]
+    )
+    model_config = LlamaForMultiTaskConfig(
+        fields=gene2vec_fields,
+        label_columns=dm.label_columns,
+        num_attention_heads=2,
+        num_hidden_layers=2,
+        intermediate_size=64,
+        hidden_size=32,
+        attention="torch",  # Use torch attention for CPU testing
+    )
+    pl_module = MultiTaskTrainingModule(
+        model_config, trainer_config, label_dict=dm.label_dict
+    )
+    task_config = config.PredictTaskConfig(
+        precision="32",
+        accelerator="cpu",
+        output_embeddings=True,
+        output_predictions=True,
+        enable_progress_bar=False,
+        enable_model_summary=False,
+        callbacks=[],
+    )
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        task_config.default_root_dir = tmpdir
+        hidden_size = model_config.hidden_size
+
+        # Test pooling_layer
+        pooler_layer_names, pooler_layer_embeddings = get_embeddings(
+            dm, pl_module, task_config, pooling_method="pooling_layer"
+        )
+        assert pooler_layer_embeddings.shape == (test_size, hidden_size)
+
+        # Test first_token
+        first_token_names, first_token_embeddings = get_embeddings(
+            dm, pl_module, task_config, pooling_method="first_token"
+        )
+        assert first_token_embeddings.shape == (test_size, hidden_size)
+
+        # Test mean_pooling
+        mean_pooling_names, mean_pooling_embeddings = get_embeddings(
+            dm, pl_module, task_config, pooling_method="mean_pooling"
+        )
+        assert mean_pooling_embeddings.shape == (test_size, hidden_size)
+
+        # Test multi-position stacking with list of integers
+        multi_position_list = [0, 1, 2]
+        multi_position_names, multi_position_embeddings = get_embeddings(
+            dm, pl_module, task_config, pooling_method=multi_position_list
+        )
+        assert multi_position_embeddings.shape == (
+            test_size,
+            len(multi_position_list) * hidden_size,
+        )
+
+        # Verify all methods produce different embeddings
+        with pytest.raises(AssertionError):
+            np.testing.assert_allclose(first_token_embeddings, pooler_layer_embeddings)
+        with pytest.raises(AssertionError):
+            np.testing.assert_allclose(mean_pooling_embeddings, pooler_layer_embeddings)
+        with pytest.raises(AssertionError):
+            np.testing.assert_allclose(first_token_embeddings, mean_pooling_embeddings)
+
+
 def get_embeddings(dm, pl_module, task_config, pooling_method):
     pl_module.trainer_config.pooling_method = pooling_method
     pl_trainer = task_utils.make_trainer_for_task(task_config)

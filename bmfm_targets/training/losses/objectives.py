@@ -180,7 +180,7 @@ class MSEObjective(Objective):
         For regression with shape [batch, 1], flatten to [batch] to match old behavior.
         """
         if logits.ndim == 2 and logits.shape[1] == 1:
-            preds = logits.view(-1)
+            preds = logits.reshape(-1)
         else:
             preds = logits
         if self.link_function == "exp":
@@ -272,7 +272,7 @@ class MAEObjective(Objective):
         For regression with shape [batch, 1], flatten to [batch] to match old behavior.
         """
         if logits.ndim == 2 and logits.shape[1] == 1:
-            preds = logits.view(-1)
+            preds = logits.reshape(-1)
         else:
             preds = logits
         if self.link_function == "exp":
@@ -400,8 +400,8 @@ class IsZeroBCEObjective(Objective):
         self, logits: torch.Tensor, labels: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Prepare inputs for binary metrics - ensure 1D tensors."""
-        predictions = self.get_predictions(logits).view(-1)
-        return (predictions, labels.to(predictions.dtype).view(-1))
+        predictions = self.get_predictions(logits).reshape(-1)
+        return (predictions, labels.to(predictions.dtype).reshape(-1))
 
     def default_metrics(self) -> list[dict]:
         """Return default metrics for binary is_zero classification."""
@@ -458,8 +458,8 @@ class IsZeroFocalObjective(Objective):
         self, logits: torch.Tensor, labels: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Prepare inputs for binary metrics - ensure 1D tensors."""
-        predictions = self.get_predictions(logits).view(-1)
-        return (predictions, labels.to(predictions.dtype).view(-1))
+        predictions = self.get_predictions(logits).reshape(-1)
+        return (predictions, labels.to(predictions.dtype).reshape(-1))
 
     def default_metrics(self) -> list[dict]:
         """Return default metrics for binary is_zero classification."""
@@ -523,7 +523,7 @@ class BCEWithLogitsObjective(Objective):
         if self.output_size is None:
             raise ValueError("Objective not bound. Call bind() first.")
         return (
-            torch.sigmoid(logits.view(-1, self.output_size)),
+            torch.sigmoid(logits.reshape(-1, self.output_size)),
             labels.to(torch.int64),
         )
 
