@@ -51,38 +51,96 @@ def test_detection_vs_quantification_rho(skills):
     assert glp.plot_detection_vs_quantification(skills)[1] == pytest.approx(-1)
 
 
-def test_family_intervals_exclude_zero_only_when_significant():
-    gate = pd.DataFrame(
+def test_group_median_intervals_exclude_zero_only_when_significant():
+    comparison = pd.DataFrame(
         {
-            "family": ["edge", "strong", "null"],
+            "group": ["edge", "strong", "null"],
             "n": [10, 20, 30],
-            "delta_median": [0.5, -1.0, 0.1],
+            "median_diff": [0.5, -1.0, 0.1],
             "p_median": [0.05, 0.001, 0.8],
         }
     )
-    table = glp.family_intervals(gate)
+    table = glp.group_median_intervals(comparison)
     assert table.loc["edge", "low"] == pytest.approx(0)
     assert table.loc["edge", "high"] == pytest.approx(1)
     assert table.loc["strong", "high"] < 0
     assert table.loc["null", "low"] < 0 < table.loc["null", "high"]
-    ax = glp.plot_family_intervals(table, table, families=["edge", "strong"])
+    ax = glp.plot_group_median_intervals(table, table, groups=["edge", "strong"])
     labels = [t.get_text() for t in ax.get_yticklabels()]
     assert labels == ["strong (n=20)", "edge (n=10)"]
 
+    with pytest.raises(ValueError, match="level"):
+        glp.group_median_intervals(comparison, level=1.0)
+    with pytest.raises(KeyError, match="median_diff"):
+        glp.group_median_intervals(pd.DataFrame({"group": ["a"]}))
 
-def test_trajectories_and_ranks_known_case():
-    families = pd.Series({"g1": "A", "g2": "A", "g3": "B"})
+
+def test_plot_skills_by_group_orders_filters_and_marks_medians(skills):
+    labels = np.array(["unassigned"] * len(skills), dtype=object)
+    labels[:60] = "constitutive"
+    labels[60:110] = "identity_associated"
+    labels[110:115] = "too_small"
+    groups = pd.Series(labels, index=skills.index)
+
+    # Give constitutive higher quantification skill and identity higher detection AUC.
+    skills = skills.copy()
+    skills.loc[groups == "constitutive", "q_skill"] += 2.0
+    skills.loc[groups == "constitutive", "det_auc"] = 0.62
+    skills.loc[groups == "identity_associated", "q_skill"] -= 2.0
+    skills.loc[groups == "identity_associated", "det_auc"] = 0.94
+
+    ax_det, ax_quant = glp.plot_skills_by_group(skills, groups, min_size=10)
+    tick_labels = [t.get_text() for t in ax_det.get_yticklabels()]
+    assert tick_labels == [
+        "identity_associated (n=50)",
+        "unassigned (n=285)",
+        "constitutive (n=60)",
+    ]
+    assert len(ax_det.patches) == 3
+    assert len(ax_quant.patches) == 3
+
+    assert ax_det.lines[-1].get_xdata()[0] == pytest.approx(skills["det_auc"].median())
+    assert ax_quant.lines[-1].get_xdata()[0] == pytest.approx(
+        skills["q_skill"].median()
+    )
+
+    # Explicit order and independent axes populate labels on both panels while
+    # keeping the reference line at the full-pool median.
+    _, (custom_det, custom_quant) = plt.subplots(1, 2)
+    glp.plot_skills_by_group(
+        skills,
+        groups,
+        order=["constitutive", "identity_associated", "too_small"],
+        min_size=10,
+        axes=(custom_det, custom_quant),
+    )
+    expected_custom = ["constitutive (n=60)", "identity_associated (n=50)"]
+    assert [t.get_text() for t in custom_det.get_yticklabels()] == expected_custom
+    assert [t.get_text() for t in custom_quant.get_yticklabels()] == expected_custom
+    assert custom_det.lines[-1].get_xdata()[0] == pytest.approx(
+        skills["det_auc"].median()
+    )
+
+    with pytest.raises(ValueError, match="No groups"):
+        glp.plot_skills_by_group(skills, groups, min_size=1000)
+    dup = pd.Series(["a", "a"], index=["g0", "g0"])
+    with pytest.raises(ValueError, match="unique"):
+        glp.plot_skills_by_group(skills, dup)
+
+
+def test_group_median_trajectories_and_ranks_known_case():
+    groups = pd.Series({"g1": "A", "g2": "A", "g3": "B"})
     tables = {
         2: pd.DataFrame({"err": [1.0, 3.0, 5.0]}, index=["g1", "g2", "g3"]),
         1: pd.DataFrame({"err": [9.0, 9.0, 4.0]}, index=["g1", "g2", "g3"]),
     }
-    traj = glp.family_trajectories(tables, families, "err")
+    traj = glp.group_median_trajectories(tables, groups, "err")
     assert traj.index.tolist() == [1, 2]
     assert traj["A"].tolist() == [9, 2]
     assert traj["B"].tolist() == [4, 5]
     assert glp.rank_trajectories(traj, False)["A"].tolist() == [2, 1]
     assert glp.rank_trajectories(traj, True)["A"].tolist() == [1, 2]
-    ax = glp.plot_family_trajectories(traj, ["A"])
+    ax = glp.plot_group_trajectories(traj, ["A"])
     assert [t.get_text() for t in ax.get_legend().get_texts()] == ["A"]
 
 
