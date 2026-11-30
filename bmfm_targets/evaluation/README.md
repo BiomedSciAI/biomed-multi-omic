@@ -4,8 +4,8 @@ Analysis code that works on predictions, embeddings and metric tables.
 
 | Module | Use |
 |---|---|
-| `gene_learnability` | Per-gene detection and quantification skill; which gene families differ from random gene sets |
-| `gene_learnability_plots` | Plots of those skills, over genes, families and training |
+| `gene_learnability` | Per-gene detection and quantification skills; group tests (random-set Monte Carlo, one-vs-rest Mann-Whitney, Fisher enrichment) |
+| `gene_learnability_plots` | Plots of per-gene and per-group skills across expression levels, gene groups, models and training |
 | `expression_baselines` | Cross-fitted baselines for the expression level of expressed genes, and model error relative to them |
 | `model_comparison` | Ranks, paired tests and z-scores of models over benchmark blocks |
 | `ontology` | Zero-shot cell type predictions on the cell ontology |
