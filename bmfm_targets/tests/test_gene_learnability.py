@@ -325,11 +325,16 @@ def test_compare_groups_to_random_sets_min_ks_blocks_large_group_with_tiny_shift
 
 
 def test_compare_groups_to_random_sets_validates_inputs():
-    empty = gl.compare_groups_to_random_sets(
-        pd.Series(dtype=float), pd.Series(dtype=object)
-    )
-    assert empty.empty
-    assert "significant" in empty.columns
+    genes = [f"g{i}" for i in range(20)]
+    values = pd.Series(np.arange(20.0), index=genes)
+    groups = pd.Series(["A"] * 10 + ["B"] * 10, index=genes)
+    none_tested = gl.compare_groups_to_random_sets(values, groups, min_size=11)
+    assert none_tested.empty
+    assert "significant" in none_tested.columns
+
+    # Annotations with a RangeIndex share no genes with a gene-indexed table.
+    with pytest.raises(ValueError, match="share no genes"):
+        gl.compare_groups_to_random_sets(values, groups.reset_index(drop=True))
 
     with pytest.raises(ValueError, match="unique"):
         gl.compare_groups_to_random_sets(
@@ -506,3 +511,22 @@ def test_fisher_group_enrichment_rejects_invalid_inputs():
             pd.Series(["a", "b"], index=["g0", "g1"]),
             min_size=0,
         )
+
+
+@pytest.mark.parametrize(
+    "test_fn",
+    [gl.mannwhitney_one_vs_rest, gl.fisher_group_enrichment],
+)
+def test_group_tests_reject_disjoint_indexes_and_allow_no_eligible_groups(test_fn):
+    genes = [f"g{i}" for i in range(20)]
+    values = pd.Series([True, False] * 10, index=genes)
+    groups = pd.Series(["A"] * 10 + ["B"] * 10, index=genes)
+    if test_fn is gl.mannwhitney_one_vs_rest:
+        values = values.astype(float)
+
+    none_tested = test_fn(values, groups, min_size=11)
+    assert none_tested.empty
+    assert "q_value" in none_tested.columns
+
+    with pytest.raises(ValueError, match="share no genes"):
+        test_fn(values, groups.reset_index(drop=True))

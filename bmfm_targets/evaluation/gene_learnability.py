@@ -254,7 +254,13 @@ def _align_gene_series(first: pd.Series, second: pd.Series) -> pd.DataFrame:
     if first.index.has_duplicates or second.index.has_duplicates:
         raise ValueError("Gene index must be unique")
     joined = pd.concat({"first": first, "second": second}, axis=1, join="inner")
-    return joined.dropna(subset=["first", "second"])
+    joined = joined.dropna(subset=["first", "second"])
+    if joined.empty:
+        raise ValueError(
+            "The two series share no genes with non-null values; check that both "
+            "are indexed by gene symbol in the same case"
+        )
+    return joined
 
 
 def _ks_vs_pool(pool_sorted: np.ndarray, sample_sorted: np.ndarray) -> np.ndarray:
@@ -335,7 +341,8 @@ def compare_groups_to_random_sets(
     Sampling with replacement widens the null slightly when a group is a large
     fraction of the pool, making the test conservative for the largest groups.
 
-    p-values are Benjamini-Hochberg adjusted across tested groups. `significant` is
+    p-values are Benjamini-Hochberg adjusted across the groups tested in this call
+    (apply `bh_fdr` to concatenated p-values to correct across calls). `significant` is
     True when `q_median < q_thresh` and `ks >= min_ks`; the minimum KS distance
     excludes very large groups whose distribution closely matches the pool despite a
     small, statistically detectable median shift.
@@ -454,6 +461,11 @@ def mannwhitney_one_vs_rest(
         `group`, `n`, `n_rest`, `median`, `rest_median`, `median_diff`, `u_stat`,
         `rank_biserial`, `p_value`, `q_value`.
 
+        `q_value` is the Benjamini-Hochberg adjustment of `p_value` across the
+        groups in this call. To correct across several calls (for example two
+        skills, or two gene sets), apply `bh_fdr` to their concatenated `p_value`
+        columns.
+
     """
     if min_size < 1:
         raise ValueError("min_size must be at least 1")
@@ -551,6 +563,11 @@ def fisher_group_enrichment(
         DataFrame with one row per tested group, sorted by `group`:
         `group`, `n`, `n_hits`, `hit_rate`, `rest_rate`, `odds_ratio`,
         `log2_odds_ratio`, `p_value`, `q_value`.
+
+        `q_value` is the Benjamini-Hochberg adjustment of `p_value` across the
+        groups in this call. To correct across several calls (for example two
+        skills, or two gene sets), apply `bh_fdr` to their concatenated `p_value`
+        columns.
 
     """
     if min_size < 1:
