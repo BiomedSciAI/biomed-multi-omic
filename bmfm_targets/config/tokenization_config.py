@@ -170,8 +170,18 @@ class FieldInfo:
           Other option is "continuous_value_encoder".
         is_input (bool): Whether the field is an input field. Defaults to True. Non-input fields
           are used for sequence labeling tasks or MLM with noise applied to inputs such as RDA.
-        decode_modes (list[str]): Output modes to use when masking options are
-            "token_scores" or "regression"
+        decode_modes (dict[str, dict] | list[str]): Output heads for the field, as
+            {mode: options} (a list means no options). Modes: "token_scores",
+            "regression", "is_zero", "mvc_regression", "mvc_is_zero", and
+            "wced" (options `vocab_field`, `logit_outputs`; required). Optional:
+              - `decode_from`: "sequence" (default), "pooled", an int position, or a
+                list of positions decoded concatenated. Not the same key as
+                LabelColumnInfo.decode_from. For wced, 0 gives the same loss as the
+                default without materializing logits at every position.
+              - `bottleneck_dim`: project to this width first (untied decoders only).
+              - wced `use_perceiver` with `num_cls_tokens`, `num_decoder_layers`,
+                `num_heads`: Perceiver IO decoder over the first num_cls_tokens
+                positions; cannot be combined with `decode_from`.
 
         encoder_kwargs: dict
             Parameters for the continuous value encoder. There are three types of encoders available:
@@ -329,6 +339,9 @@ class LabelColumnInfo:
     label_ontology : str, optional
         Name of the ontology associated with this label column. Ontologies are stored in
         subfolders under `datasets/cell_ontology`. Default is None.
+    decode_from : int, optional
+        Sequence position (e.g. a `prepend_tokens` CLS) this label's head reads. Default
+        None reads the pooled output. Distinct from `decode_from` in a field's decode_modes.
 
     Attributes
     ----------

@@ -287,12 +287,14 @@ def classification_loss(
     elif problem_type == "single_label_classification":
         if loss_name == "focal":
             loss = focal_loss(
-                logits.view(-1, output_size), labels.view(-1), focal_gamma=focal_gamma
+                logits.reshape(-1, output_size),
+                labels.reshape(-1),
+                focal_gamma=focal_gamma,
             )
         elif loss_name == "cross_entropy":
             loss = ce_loss(
-                logits.view(-1, output_size),
-                labels.view(-1),
+                logits.reshape(-1, output_size),
+                labels.reshape(-1),
                 label_smoothing=label_smoothing,
             )
     elif (
@@ -329,7 +331,7 @@ def mse_loss(logits, labels, ignore_index=-100.0, ignore_zero=False, shrinkage=0
         shrinkage: L2 penalty weight on predictions (Ridge-style). Encourages predicting zero.
     """
     if labels.shape != logits.shape:
-        labels = labels.view(logits.shape)
+        labels = labels.reshape(logits.shape)
 
     if ignore_zero:
         ignore_mask = (labels == ignore_index) | (labels == 0.0)
@@ -369,7 +371,7 @@ def mae_loss(
                        Treats small deviations as zero. Good for your deviation prediction use case.
     """
     if labels.shape != logits.shape:
-        labels = labels.view(logits.shape)
+        labels = labels.reshape(logits.shape)
 
     if ignore_zero:
         ignore_mask = (labels == ignore_index) | (labels == 0.0)

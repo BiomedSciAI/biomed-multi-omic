@@ -32,7 +32,24 @@ Key `encoder_kwargs`:
 - `token_scores` — per-token classification over the field's vocab. Used for MLM-style masked token prediction on the `genes` field.
 - `regression` — scalar regression head per token.
 - `is_zero` — binary head predicting whether the value is zero.
-- `wced: {vocab_field: genes, logit_outputs: [mse, is_zero_bce]}` — the WCED decoder. Attaches a shallow decoder that projects from CLS to vocab-sized MSE + is-zero BCE heads. The `vocab_field` tells the WCED decoder which field's vocab to target.
+- `wced: {vocab_field: genes, logit_outputs: [mse, is_zero_bce]}` — the WCED decoder. Attaches a shallow decoder that maps hidden states to vocab-sized MSE + is-zero BCE heads; the loss reads position 0 (`[CLS]`). The `vocab_field` tells the WCED decoder which field's vocab to target.
+
+### Optional decoder options (pretraining from scratch only)
+
+All default to off and every released checkpoint uses the defaults. They change the decoder's parameter layout, so never add them to a config that loads a `checkpoint=`.
+
+Per decode mode (under `decode_modes.<mode>`):
+
+- `decode_from` — what the decoder reads: `sequence` (default, every position), `pooled`, an int position, or a list of positions decoded concatenated. **For WCED set `decode_from: 0`**: the default decodes every position into a `[batch, seq_len, vocab, 2]` tensor and the loss keeps only position 0, so at long sequence lengths `0` is the difference between fitting a batch and OOM. Same loss and gradients. This is a different key from `LabelColumnInfo.decode_from` (int only, routes a label head).
+- `bottleneck_dim` — project to this width (≤ `hidden_size`) before the output layer. Untied decoders only.
+- `use_perceiver: true` (wced only), with `num_cls_tokens` (default 4), `num_decoder_layers` (1–4), `num_heads` (must divide `hidden_size`) — Perceiver IO decoder: each gene cross-attends to the first `num_cls_tokens` positions. Prepend at least that many CLS tokens with `tokenizer.prepend_tokens`; setting `decode_from` with it is an error.
+
+Model-level (under `model_config`; honoured by `SCBertForMultiTaskModeling` and `LlamaForMultiTaskModel` only — elsewhere decoders stay untied and a warning says so):
+
+- `tie_decoder_weights: true` — `token_scores` and `wced` decoders reuse the input embedding of their vocab (`vocab_field` for wced); `regression`/`is_zero` are never tied. transformers' `tie_word_embeddings` is ignored (released checkpoints store it as `true`). Incompatible with `bottleneck_dim`.
+- `detach_decoder_gradients: true` — tied matrix gets gradient from the encoder path only.
+- `decoder_projection: true` — learnable near-identity projection on the tied matrix (one per WCED output; then `decode_from` must be an int, not a list).
+- `prediction_head_type: swiglu` — gated head transform instead of dense+GELU.
 
 A field can have multiple decode modes simultaneously. Example from MLM+RDA:
 
@@ -91,7 +108,7 @@ label_columns:
     decode_from: 4          # reads [CLS_3]
 ```
 
-Position 0 (`[CLS]`) is reserved for the WCED decoder here.
+Position 0 (`[CLS]`) is reserved for the WCED decoder here. (A Perceiver WCED decoder reads positions 0..`num_cls_tokens`-1, which overlaps these label positions.)
 
 ### Implications for downstream users
 

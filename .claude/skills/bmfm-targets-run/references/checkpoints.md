@@ -43,7 +43,7 @@ As of April 2026 the v2 provenance yamls are now checked in under `run/checkpoin
 
 **MLM-specific (32m):** decode_modes `[regression, is_zero]` on expressions; single `[CLS]`; expressions losses are `mse` (ignore_zero) + `is_zero_bce` (weight 1.5). Donor_id is adversarial via `gradient_reversal_coefficient: 1.0`.
 
-**WCED-specific (47m):** decode_modes `{wced: {vocab_field: genes, logit_outputs: [mse, is_zero_bce]}}` on expressions; five prepend tokens and label-to-CLS routing via `decode_from` (see `references/fields_tokenizer.md` for how `decode_from` works); WCED losses target `all_genes` (active, weight 1.0) plus `input_genes` and `non_input_genes` (zeroed weights, present for head compatibility). HCE for cell_type_ontology_term_id, focal for tissue/tissue_general/donor_id/sex; **donor_id has no GRL here** (different from the 32m).
+**WCED-specific (47m):** decode_modes `{wced: {vocab_field: genes, logit_outputs: [mse, is_zero_bce]}}` on expressions; five prepend tokens and label-to-CLS routing via `decode_from` (see `references/fields_tokenizer.md` for how `decode_from` works); WCED losses target `all_genes` (active, weight 1.0) plus `input_genes` and `non_input_genes` (zeroed weights, present for head compatibility). HCE for cell_type_ontology_term_id, focal for tissue/tissue_general/donor_id/sex; **donor_id has no GRL here** (different from the 32m). All released checkpoints use the default decoder (untied, `standard` head, no Perceiver); don't add the optional decoder keys from `references/fields_tokenizer.md` when loading them.
 
 ## Pooling method by checkpoint
 

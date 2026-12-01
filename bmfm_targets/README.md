@@ -149,6 +149,8 @@ model:
   checkpoint: null
 ```
 
+Optional decoder settings, all off by default and unused by the released checkpoints: `prediction_head_type: swiglu`, and for the multitask models `tie_decoder_weights`, `detach_decoder_gradients` and `decoder_projection`. Per-field decoder options (`decode_from`, `bottleneck_dim`, a Perceiver WCED decoder) go under the field's `decode_modes`; see the `FieldInfo` and `SCBertConfig` docstrings.
+
 ### Trainer
 Multiple losses can be used simultaneously with different weights. If there are masked fields in the `fields` section, or if the task is `sequence_labeling` then field losses (identified by `field_name`) can be used.
 If the dataset has labels and the `label_columns` section is set, then `label_column` losses can be used.

@@ -132,7 +132,10 @@ def test_zheng68k_predict_no_train_including_non_input_fields(
         }
 
 
-def test_different_pooling_choices_respected(gene2vec_fields, sciplex3_label_columns):
+@pytest.mark.parametrize("arch", ["scbert", "llama"])
+def test_different_pooling_choices_respected(
+    gene2vec_fields, sciplex3_label_columns, arch
+):
     test_size = 10
     dm = SciPlex3DataModule(
         dataset_kwargs={
@@ -151,13 +154,20 @@ def test_different_pooling_choices_respected(gene2vec_fields, sciplex3_label_col
     trainer_config = config.TrainerConfig(
         losses=[LossTask.from_label("cell_type", objective=CrossEntropyObjective())]
     )
-    model_config = config.SCBertConfig(
+    if arch == "llama":
+        from bmfm_targets.models.predictive.llama import LlamaForMultiTaskConfig
+
+        config_class, extra = LlamaForMultiTaskConfig, {"attention": "torch"}
+    else:
+        config_class, extra = config.SCBertConfig, {}
+    model_config = config_class(
         fields=gene2vec_fields,
         label_columns=dm.label_columns,
         num_attention_heads=2,
         num_hidden_layers=2,
         intermediate_size=64,
         hidden_size=32,
+        **extra,
     )
     pl_module = MultiTaskTrainingModule(
         model_config, trainer_config, label_dict=dm.label_dict

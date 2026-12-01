@@ -101,12 +101,13 @@ class BaseTrainingModule(pl.LightningModule):
                 model_config.label_columns = []
 
         # Every released checkpoint pickles tie_word_embeddings=True (the old
-        # transformers default). These models never tie embeddings, so pin it to
-        # False rather than depend on tie_weights() tolerating the stale flag.
+        # transformers default). transformers' tying is never used (decoder tying is
+        # the separate `tie_decoder_weights`), so pin it to False rather than depend
+        # on tie_weights() tolerating the stale flag.
         if getattr(model_config, "tie_word_embeddings", False):
             logger.info(
-                "Forcing tie_word_embeddings=False: these models do not tie "
-                "input/output embeddings, and a checkpoint config predating that "
+                "Forcing tie_word_embeddings=False: transformers' tying is unused "
+                "(decoders tie via tie_decoder_weights), and a checkpoint config predating that "
                 "declaration otherwise crashes in tie_weights()."
             )
             model_config.tie_word_embeddings = False
@@ -266,7 +267,7 @@ class BaseTrainingModule(pl.LightningModule):
         predictions = calculate_predictions(self.loss_tasks, outputs.logits)
         for metric_key, task_outputs, task_labels in metric_inputs:
             if metric_key in duplicated_metric_keys:
-                task_outputs = predictions[metric_key].view(task_labels.shape)
+                task_outputs = predictions[metric_key].reshape(task_labels.shape)
                 if metric_key in model_outputs:
                     continue
             # ignore -100 labels explicitly when dealing with PCC-type outputs
@@ -426,6 +427,7 @@ class BaseTrainingModule(pl.LightningModule):
             self.log_metrics(
                 step_metrics, split="train", batch_size=batch_size, suffix="_step"
             )
+
         if loss != 0.0:
             return loss
         else:
@@ -1028,8 +1030,19 @@ def get_weight_decay_groups(weight_decay, model):
     if weight_decay is not None:
         decay = set()
         no_decay = set()
+        # Import here to avoid circular dependency
+        from bmfm_targets.models.predictive.layers import (
+            FieldDecoder,
+            NearIdentityLinear,
+            PerceiverWCEDDecoder,
+        )
+
         whitelist_weight_modules = (torch.nn.Linear,)
+        # Matched on their own `weight` only: the Perceiver also contains LayerNorms
+        decoder_weight_modules = (FieldDecoder, PerceiverWCEDDecoder)
+        # NearIdentityLinear: decay would pull it toward zero, not toward identity
         blacklist_weight_modules = (
+            NearIdentityLinear,
             torch.nn.LayerNorm,
             torch.nn.Embedding,
             torch.nn.Conv2d,
@@ -1040,6 +1053,11 @@ def get_weight_decay_groups(weight_decay, model):
                 # random note: because named_modules and named_parameters are recursive
                 # we will see the same tensors p many many times. but doing it this way
                 # allows us to know which parent module any tensor p belongs to...
+
+                # Skip if already categorized (avoids double-counting in recursive traversal)
+                if fpn in decay or fpn in no_decay:
+                    continue
+
                 if (
                     pn.endswith("bias")
                     or pn.endswith("basis")
@@ -1048,14 +1066,17 @@ def get_weight_decay_groups(weight_decay, model):
                 ):
                     # all biases will not be decayed
                     no_decay.add(fpn)
-                if "lora_magnitude_vector" in pn:
+                elif "lora_magnitude_vector" in pn:
+                    no_decay.add(fpn)
+                elif pn.endswith("weight") and isinstance(m, blacklist_weight_modules):
+                    # weights of blacklist modules will NOT be weight decayed; checked
+                    # before the whitelist because NearIdentityLinear is an nn.Linear
                     no_decay.add(fpn)
                 elif pn.endswith("weight") and isinstance(m, whitelist_weight_modules):
                     # weights of whitelist modules will be weight decayed
                     decay.add(fpn)
-                elif pn.endswith("weight") and isinstance(m, blacklist_weight_modules):
-                    # weights of blacklist modules will NOT be weight decayed
-                    no_decay.add(fpn)
+                elif pn == "weight" and isinstance(m, decoder_weight_modules):
+                    decay.add(fpn)
 
         # validate that we considered every parameter
         param_dict = dict(model.named_parameters())

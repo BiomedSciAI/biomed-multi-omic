@@ -21,6 +21,7 @@ from bmfm_targets.models.predictive.layers import (
     SCMultiTaskHead,
     SCOnlyMLMHead,
     SCPooler,
+    extract_field_embeddings,
 )
 
 from .config import (
@@ -172,7 +173,8 @@ class LlamaForMultiTaskModel(nn.Module, CheckpointMixin):
 
         self.config = config
         self.core = LlamaEncoderWithPoolingHead(config)
-        self.cls = SCMultiTaskHead(config)
+        embeddings = extract_field_embeddings(self.core.encoder.embeddings, config)
+        self.cls = SCMultiTaskHead(config, embeddings=embeddings)
         self.load_checkpoint()
 
     def get_base_model(self):

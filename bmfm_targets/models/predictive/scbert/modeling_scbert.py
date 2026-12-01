@@ -23,6 +23,9 @@ from bmfm_targets.models.model_utils import (
 )
 from bmfm_targets.models.predictive.attentions import attention_factory
 from bmfm_targets.models.predictive.layers import (
+    FieldDecoder,
+    NearIdentityLinear,
+    PerceiverWCEDDecoder,
     SCEmbeddingsLayer,
     SCIntermediate,
     SCMultiTaskHead,
@@ -31,6 +34,7 @@ from bmfm_targets.models.predictive.layers import (
     SCPooler,
     SCSelfOutput,
     SCSequenceLabelingHead,
+    extract_field_embeddings,
 )
 from bmfm_targets.training.serialization import prepare_model_dict_from_checkpoint
 
@@ -376,7 +380,9 @@ class SCBertPreTrainedModel(AttentionMaskMixin, PreTrainedModel):
 
     def _init_weights(self, module):
         """Initialize the weights. For the embedding layers - the initialization is in layers.py."""
-        if isinstance(module, nn.Linear):
+        if isinstance(module, NearIdentityLinear):
+            module.reset_parameters()
+        elif isinstance(module, nn.Linear):
             # Slightly different from the TF version which uses truncated_normal for initialization
             # cf https://github.com/pytorch/pytorch/pull/5617
             # transformers v5 wraps initialize_weights with guard_torch_init_functions, so
@@ -387,6 +393,14 @@ class SCBertPreTrainedModel(AttentionMaskMixin, PreTrainedModel):
         elif isinstance(module, nn.LayerNorm):
             nn.init.zeros_(module.bias)
             nn.init.ones_(module.weight)
+        elif isinstance(module, FieldDecoder | PerceiverWCEDDecoder):
+            # Not nn.Linear subclasses: the same init the nn.Linear branch gives, for the
+            # weight they own (a tied one belongs to, and is initialized with, the embedding)
+            if not module.is_tied:
+                nn.init.normal_(
+                    module.weight, mean=0.0, std=self.config.initializer_range
+                )
+            nn.init.zeros_(module.bias)
 
     def _set_gradient_checkpointing(self, module, value=False):
         if isinstance(module, SCBertEncoder):
@@ -900,7 +914,8 @@ class SCBertForMultiTaskModeling(SCBertPreTrainedModel):
 
         self.dropout = nn.Dropout(config.classifier_dropout)
         self.scbert = SCBertModel(config)
-        self.cls = SCMultiTaskHead(config)
+        embeddings = extract_field_embeddings(self.scbert.embeddings, config)
+        self.cls = SCMultiTaskHead(config, embeddings=embeddings)
         # Initialize weights and apply final processing
         self.post_init()
         if self.config.checkpoint:

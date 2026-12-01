@@ -5,6 +5,7 @@ logger = logging.getLogger(__name__)
 from functools import partial
 
 import torch
+import torch.nn.functional as F
 from torch import Tensor, nn
 from transformers.activations import ACT2FN
 from transformers.configuration_utils import PretrainedConfig
@@ -16,6 +17,83 @@ from ..model_utils import (
     MaskedLMOutputWithEmbeddings,
     SequenceClassifierOutputWithEmbeddings,
 )
+
+
+def extract_field_embeddings(
+    embeddings_module: nn.Module, config: SCModelConfigBase
+) -> dict[str, nn.Embedding] | None:
+    """
+    Collect the field embedding layers a decoder can tie its weight to.
+
+    Args:
+    ----
+        embeddings_module: Module containing field-specific embedding layers
+        config: Model config with fields and tie_decoder_weights flag
+
+    Returns:
+    -------
+        Dict mapping field names to their nn.Embedding, or None if tying disabled
+    """
+    # Not transformers' tie_word_embeddings: released checkpoints pickle that as True
+    if not getattr(config, "tie_decoder_weights", False):
+        return None
+
+    embeddings = {}
+    for field in config.fields:
+        embedding_layer = getattr(
+            embeddings_module, f"{field.field_name}_embeddings", None
+        )
+        if isinstance(embedding_layer, nn.Embedding):
+            embeddings[field.field_name] = embedding_layer
+
+    return embeddings if embeddings else None
+
+
+def resolve_tied_weight(source: nn.Module | nn.Parameter) -> nn.Parameter:
+    return source.weight if isinstance(source, nn.Module) else source
+
+
+class NearIdentityLinear(nn.Linear):
+    """
+    Square projection initialized to identity plus noise, so Adam sees a nonzero gradient
+    from the first step. Initializes itself as a leaf module, which transformers 5 always
+    visits; it can skip a parent that owns no parameters of its own.
+    """
+
+    def __init__(self, dim: int, std: float):
+        self.__dict__["init_std"] = std
+        super().__init__(dim, dim, bias=False)
+
+    def reset_parameters(self) -> None:
+        if getattr(self.weight, "_is_hf_initialized", False):
+            return
+        with torch.no_grad():
+            self.weight.copy_(
+                torch.eye(
+                    *self.weight.shape,
+                    dtype=self.weight.dtype,
+                    device=self.weight.device,
+                )
+                + torch.randn_like(self.weight) * self.init_std
+            )
+
+
+class TiedWeightMixin:
+    """Exposes ``self.weight`` from a tied embedding without registering it on this module."""
+
+    def _tie_weight(self, source: nn.Module | nn.Parameter) -> None:
+        # Kept out of _parameters/_buffers and read live: transformers 5 from_pretrained
+        # replaces the embedding's Parameter object, which would strand a registered alias.
+        self.__dict__["_tied_source"] = source
+
+    @property
+    def is_tied(self) -> bool:
+        return self.__dict__.get("_tied_source") is not None
+
+    def __getattr__(self, name: str):
+        if name == "weight" and self.__dict__.get("_tied_source") is not None:
+            return resolve_tied_weight(self.__dict__["_tied_source"])
+        return super().__getattr__(name)
 
 
 class SCEmbeddingsLayer(nn.Module):
@@ -319,50 +397,31 @@ def get_embeddings_from_outputs(
     """
     if pooling_method == "pooling_layer":
         return outputs.embeddings
-    if pooling_method == "first_token":
-        assert outputs.hidden_states is not None
-        last_hidden_states = outputs.hidden_states[-1]
-        # use CLS token only
-        return last_hidden_states[:, 0, :]
-    if pooling_method == "mean_pooling":
-        assert outputs.hidden_states is not None
-        last_hidden_states = outputs.hidden_states[-1]
-        # use everything except CLS token
-        return masked_mean(last_hidden_states[:, 1:, :], attention_mask[:, 1:])
-    elif isinstance(pooling_method, list):
-        # multi-method concatenation: concatenate embeddings from multiple pooling methods
-        assert outputs.hidden_states is not None
-        last_hidden_states = outputs.hidden_states[-1]
-        position_embeddings = []
+    assert outputs.hidden_states is not None, "hidden_states required for this method"
+    # A bare tensor is the last layer itself (LlamaForMaskedLM); [-1] would pick a sample
+    hidden_states = outputs.hidden_states
+    last = (
+        hidden_states if isinstance(hidden_states, torch.Tensor) else hidden_states[-1]
+    )
 
-        for method in pooling_method:
-            if method == "pooling_layer":
-                # Use trained pooler output
-                position_embeddings.append(outputs.embeddings)
-            elif method == "first_token":
-                # Use CLS token at position 0
-                position_embeddings.append(last_hidden_states[:, 0, :])
-            elif method == "mean_pooling":
-                # Use mean of all non-CLS tokens
-                position_embeddings.append(
-                    masked_mean(last_hidden_states[:, 1:, :], attention_mask[:, 1:])
-                )
-            elif isinstance(method, int):
-                # Use token at specific position
-                position_embeddings.append(last_hidden_states[:, method, :])
-            else:
-                raise ValueError(
-                    f"Unsupported pooling method in list: {method}. "
-                    f"Expected int, 'pooling_layer', 'first_token', or 'mean_pooling'"
-                )
+    def one(method):
+        if method == "pooling_layer":
+            return outputs.embeddings
+        if method == "first_token":
+            return last[:, 0, :]
+        if method == "mean_pooling":
+            # everything except the CLS token
+            return masked_mean(last[:, 1:, :], attention_mask[:, 1:])
+        if isinstance(method, int):
+            return last[:, method, :]
+        raise ValueError(
+            f"Unsupported pooling method: {method}. "
+            f"Expected int, 'pooling_layer', 'first_token', or 'mean_pooling'"
+        )
 
-        return torch.cat(position_embeddings, dim=1)
-    elif isinstance(pooling_method, int):
-        decode_index = pooling_method
-        assert outputs.hidden_states is not None
-        last_hidden_states = outputs.hidden_states[-1]
-        return last_hidden_states[:, decode_index, :]
-    raise ValueError(f"Unsupported pooler type: {pooling_method}")
+    if isinstance(pooling_method, list):
+        return torch.cat([one(m) for m in pooling_method], dim=1)
+    return one(pooling_method)
 
 
 class SCSelfOutput(nn.Module):
@@ -406,11 +465,30 @@ class SCPooler(nn.Module):
         return self.activation(pooled_output)
 
 
+def _check_tied_width(source: nn.Module | nn.Parameter, width: int) -> None:
+    embedding_width = resolve_tied_weight(source).shape[1]
+    if embedding_width != width:
+        raise ValueError(
+            f"Tied embedding width {embedding_width} != decoder width {width}: "
+            "tie_decoder_weights cannot be combined with bottleneck_dim"
+        )
+
+
 def make_field_decoder(
-    config, field_name: str, decode_mode: str, output_dim: int = 1, **kwargs
+    config,
+    field_name: str,
+    decode_mode: str,
+    output_dim: int = 1,
+    embedding_weight: nn.Parameter | None = None,
+    **kwargs,
 ) -> nn.Module:
+    # Routing keys are read by SCBaseFieldDecoder, not by the decoders
+    decode_from = kwargs.pop("decode_from", "sequence")
+    kwargs.pop("vocab_field", None)
+    num_decode_tokens = len(decode_from) if isinstance(decode_from, list) else 1
+
     if decode_mode in ("regression", "is_zero"):
-        return FieldDecoder(config, **kwargs)
+        return FieldDecoder(config, num_decode_tokens=num_decode_tokens, **kwargs)
     elif decode_mode in ("mvc_regression", "mvc_is_zero"):
         return MVCFieldDecoder(config, **kwargs)
     elif decode_mode == "token_scores":
@@ -422,38 +500,329 @@ def make_field_decoder(
             raise ValueError(
                 f"Cannot use `token_scores` mode without setting vocab size for field: {field_name}"
             )
-        return FieldDecoder(config, output_dim, **kwargs)
+        return FieldDecoder(
+            config,
+            output_dim,
+            embedding_weight=embedding_weight,
+            num_decode_tokens=num_decode_tokens,
+            **kwargs,
+        )
     elif decode_mode == "wced":
-        num_outputs_per_target = len(kwargs["logit_outputs"])
         assert output_dim > 1
-        return FieldDecoder(config, output_dim, num_outputs_per_target)
+        num_outputs_per_target = len(kwargs["logit_outputs"])
+        bottleneck_dim = kwargs.get("bottleneck_dim")
+        if kwargs.get("use_perceiver", False):
+            if decode_from != "sequence":
+                raise ValueError(
+                    "use_perceiver reads the first num_cls_tokens positions itself; "
+                    f"do not also set decode_from (got {decode_from!r})"
+                )
+            perceiver_keys = ("num_cls_tokens", "num_decoder_layers", "num_heads")
+            return PerceiverWCEDDecoder(
+                config,
+                output_dim,
+                num_outputs_per_target,
+                embedding_weight=embedding_weight,
+                bottleneck_dim=bottleneck_dim,
+                **{k: kwargs[k] for k in perceiver_keys if k in kwargs},
+            )
+        return FieldDecoder(
+            config,
+            output_dim,
+            num_outputs_per_target,
+            embedding_weight=embedding_weight,
+            bottleneck_dim=bottleneck_dim,
+            num_decode_tokens=num_decode_tokens,
+        )
     else:
         raise ValueError(f"Unsupported decode mode: {decode_mode}")
 
 
-class FieldDecoder(nn.Linear):
+class PerceiverCrossAttentionLayer(nn.Module):
+    """
+    Pre-norm Perceiver IO block: fixed gene queries cross-attend to K CLS tokens, then a
+    GELU feed-forward refines the per-gene state. There is no W_Q (the gene identity
+    vectors are the queries) and no dropout.
+    """
+
+    def __init__(self, hidden_size: int, num_heads: int, ffn_ratio: int = 4):
+        super().__init__()
+        if hidden_size % num_heads != 0:
+            raise ValueError(
+                f"num_heads ({num_heads}) must divide hidden_size ({hidden_size})"
+            )
+        self.num_heads = num_heads
+        self.d_head = hidden_size // num_heads
+        self.W_K = nn.Linear(hidden_size, hidden_size, bias=False)
+        self.W_V = nn.Linear(hidden_size, hidden_size, bias=False)
+        self.W_O = nn.Linear(hidden_size, hidden_size, bias=False)
+        self.norm_kv = nn.LayerNorm(hidden_size)
+        self.ffn = nn.Sequential(
+            nn.Linear(hidden_size, hidden_size * ffn_ratio),
+            nn.GELU(),
+            nn.Linear(hidden_size * ffn_ratio, hidden_size),
+        )
+        self.norm_ffn = nn.LayerNorm(hidden_size)
+
+    def forward(
+        self, gene_state: Tensor, cls_tokens: Tensor, queries: Tensor
+    ) -> Tensor:
+        """gene_state [B, V, D], cls_tokens [B, K, D], queries [V, H, d_head] -> [B, V, D]."""
+        B, K, _ = cls_tokens.shape
+        kv = self.norm_kv(cls_tokens)
+        keys = self.W_K(kv).view(B, K, self.num_heads, self.d_head)
+        values = self.W_V(kv).view(B, K, self.num_heads, self.d_head)
+        scores = torch.einsum("vhd,bkhd->bvhk", queries, keys) * self.d_head**-0.5
+        attended = torch.einsum("bvhk,bkhd->bvhd", scores.softmax(dim=-1), values)
+        gene_state = gene_state + self.W_O(attended.reshape(*gene_state.shape))
+        return gene_state + self.ffn(self.norm_ffn(gene_state))
+
+
+class PerceiverWCEDDecoder(TiedWeightMixin, nn.Module):
+    """
+    Perceiver IO WCED decoder. Each gene's identity vector (its row of a ``[V, D]``
+    matrix, owned or tied to the gene embedding) cross-attends to the first
+    ``num_cls_tokens`` hidden states and is then scored against itself, through an
+    adapter giving N vectors per gene when N > 1. Returns ``[B, 1, V, N]`` (``[B, 1, V]``
+    if N == 1), the shape of a FieldDecoder read from a single token.
+    """
+
+    def __init__(
+        self,
+        config,
+        vocab_size: int,
+        num_outputs_per_target: int,
+        num_cls_tokens: int = 4,
+        num_decoder_layers: int = 2,
+        num_heads: int | None = None,
+        embedding_weight: nn.Module | nn.Parameter | None = None,
+        bottleneck_dim: int | None = None,
+        ffn_ratio: int = 4,
+    ):
+        super().__init__()
+        if not 1 <= num_decoder_layers <= 4:
+            raise ValueError(
+                f"num_decoder_layers must be between 1 and 4, got {num_decoder_layers}"
+            )
+        if bottleneck_dim is not None and bottleneck_dim > config.hidden_size:
+            raise ValueError(
+                f"Bottleneck dimension ({bottleneck_dim}) cannot exceed hidden_size ({config.hidden_size})"
+            )
+        self.num_outputs_per_target = num_outputs_per_target
+        self.num_cls_tokens = num_cls_tokens
+        self.detach_gradients = getattr(config, "detach_decoder_gradients", False)
+        self.initializer_range = getattr(config, "initializer_range", 0.02)
+        dim = bottleneck_dim or config.hidden_size
+        self.bottleneck_proj = (
+            nn.Linear(config.hidden_size, dim, bias=False) if bottleneck_dim else None
+        )
+        if embedding_weight is not None:
+            _check_tied_width(embedding_weight, dim)
+            self._tie_weight(embedding_weight)
+        else:
+            self.weight = nn.Parameter(torch.empty(vocab_size, dim))
+        num_heads = num_heads or getattr(config, "num_attention_heads", 8)
+        self.layers = nn.ModuleList(
+            PerceiverCrossAttentionLayer(dim, num_heads, ffn_ratio)
+            for _ in range(num_decoder_layers)
+        )
+        N = num_outputs_per_target
+        self.adapter = nn.Linear(dim, dim * N, bias=False) if N > 1 else None
+        self.bias = nn.Parameter(
+            torch.zeros(vocab_size, N) if N > 1 else torch.zeros(vocab_size)
+        )
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        # nn.init.* only: transformers 5 guards these so weights loaded from a checkpoint are kept
+        if not self.is_tied:
+            nn.init.normal_(self.weight, std=self.initializer_range)
+        if self.adapter is not None:
+            nn.init.normal_(self.adapter.weight, std=self.initializer_range)
+        nn.init.zeros_(self.bias)
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if hidden_states.size(1) < self.num_cls_tokens:
+            raise ValueError(
+                f"Perceiver decoder needs {self.num_cls_tokens} leading CLS positions, "
+                f"got a sequence of length {hidden_states.size(1)}"
+            )
+        cls_tokens = hidden_states[:, : self.num_cls_tokens, :]
+        if self.bottleneck_proj is not None:
+            cls_tokens = self.bottleneck_proj(cls_tokens)
+        # Stop-gradient blocks the decoder->embedding path; the CLS path stays attached
+        weight = self.weight.detach() if self.detach_gradients else self.weight
+        queries = weight.view(weight.shape[0], self.layers[0].num_heads, -1)
+        gene_state = weight.expand(hidden_states.size(0), -1, -1)
+        for layer in self.layers:
+            gene_state = layer(gene_state, cls_tokens, queries)
+        if self.adapter is None:
+            scores = torch.einsum("bvd,vd->bv", gene_state, weight)
+        else:
+            per_output = self.adapter(gene_state).view(
+                *gene_state.shape[:2], self.num_outputs_per_target, -1
+            )
+            scores = torch.einsum("bvnd,vd->bvn", per_output, weight)
+        return (scores + self.bias).unsqueeze(1)
+
+
+class FieldDecoder(TiedWeightMixin, nn.Module):
+    """
+    Linear decoder over a vocabulary, optionally tied to that vocabulary's embeddings.
+
+    Untied, it keeps the flat ``[V*N, D]`` weight and ``[V*N]`` bias of the original
+    nn.Linear decoder, so existing checkpoints load unchanged. Tied, the N outputs share
+    one ``[V, D]`` matrix: an adapter maps each token to N query vectors (or N per-head
+    projections transform the matrix) and the bias is ``[V, N]``, or ``[V]`` if N == 1.
+    With ``num_decode_tokens`` K > 1 it decodes K tokens concatenated (``forward_from_indices``).
+    """
+
     def __init__(
         self,
         config: SCModelConfigBase,
         output_size: int = 1,
         num_outputs_per_target: int = 1,
+        embedding_weight: nn.Module | nn.Parameter | None = None,
+        bottleneck_dim: int | None = None,
+        num_decode_tokens: int = 1,
     ):
+        super().__init__()
         self.output_size = output_size
-        self.num_outputs_per_target = num_outputs_per_target
-        super().__init__(config.hidden_size, output_size * num_outputs_per_target)
-        self.bias = nn.Parameter(torch.zeros(output_size * num_outputs_per_target))
+        self.num_outputs_per_target = N = num_outputs_per_target
+        self.detach_gradients = getattr(config, "detach_decoder_gradients", False)
+        if bottleneck_dim is not None and bottleneck_dim > config.hidden_size:
+            raise ValueError(
+                f"Bottleneck dimension ({bottleneck_dim}) cannot exceed hidden_size ({config.hidden_size})"
+            )
+        dim = bottleneck_dim or config.hidden_size
+        self.bottleneck_proj = (
+            nn.Linear(config.hidden_size, dim, bias=False) if bottleneck_dim else None
+        )
+
+        tied = embedding_weight is not None
+        if tied:
+            _check_tied_width(embedding_weight, dim)
+            self._tie_weight(embedding_weight)
+        projection = getattr(config, "decoder_projection", False) and tied
+        per_head = projection and N > 1
+        if per_head and num_decode_tokens > 1:
+            raise ValueError(
+                "decoder_projection with several logit_outputs decodes a single token: "
+                "use an int decode_from, not a list"
+            )
+        std = getattr(config, "initializer_range", 0.02)
+        self.head_projections = (
+            nn.ModuleList(NearIdentityLinear(dim, std) for _ in range(N))
+            if per_head
+            else None
+        )
+        self.decoder_proj = (
+            NearIdentityLinear(dim, std) if projection and not per_head else None
+        )
+        self.adapter = (
+            nn.Linear(dim * num_decode_tokens, dim * N, bias=False)
+            if tied and not per_head and (N > 1 or num_decode_tokens > 1)
+            else None
+        )
+        if not tied:
+            self.weight = nn.Parameter(
+                torch.empty(output_size * N, dim * num_decode_tokens)
+            )
+            self.bias = nn.Parameter(torch.empty(output_size * N))
+        else:
+            self.bias = nn.Parameter(
+                torch.empty(output_size, N) if N > 1 else torch.empty(output_size)
+            )
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        # nn.init.* only: transformers 5 guards these so weights loaded from a checkpoint are kept
+        if not self.is_tied:
+            # nn.Linear's own init, RNG draws included: models with no _init_weights (Llama)
+            # build exactly the decoder they built when FieldDecoder was an nn.Linear
+            nn.Linear.reset_parameters(self)
+        nn.init.zeros_(self.bias)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        output = super().forward(hidden_states)
+        if self.bottleneck_proj is not None:
+            hidden_states = self.bottleneck_proj(hidden_states)
+        return self._decode(hidden_states)
 
+    def forward_from_indices(
+        self, hidden_states: torch.Tensor, indices: list[int]
+    ) -> torch.Tensor:
+        """Decode the tokens at ``indices`` concatenated: [B, L, D] -> [B, 1, V(, N)]."""
+        tokens = hidden_states[:, indices, :]
+        if self.bottleneck_proj is not None:
+            tokens = self.bottleneck_proj(
+                tokens
+            )  # compress each token, then concatenate
+        return self._decode(tokens.reshape(tokens.size(0), 1, -1))
+
+    def _decode(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        weight = self.weight.detach() if self.detach_gradients else self.weight
+
+        if self.head_projections is not None:
+            outputs = [
+                torch.matmul(hidden_states, proj(weight).t())
+                for proj in self.head_projections
+            ]
+            return torch.stack(outputs, dim=-1) + self.bias
+
+        if self.decoder_proj is not None:
+            weight = self.decoder_proj(weight)
+
+        if self.adapter is not None:
+            queries = self.adapter(hidden_states).view(
+                *hidden_states.shape[:-1], self.num_outputs_per_target, -1
+            )
+            # [..., N, D] @ [D, V] -> [..., N, V] -> [..., V, N]
+            output = torch.matmul(queries, weight.t()).swapaxes(-1, -2)
+            if self.num_outputs_per_target == 1:
+                return output.squeeze(-1) + self.bias
+            return output.add_(self.bias)
+
+        output = F.linear(hidden_states, weight, self.bias)
         if self.num_outputs_per_target > 1:
             output = output.view(
-                hidden_states.size(0),
-                hidden_states.size(1),
-                self.output_size,
-                self.num_outputs_per_target,
+                *output.shape[:-1], self.output_size, self.num_outputs_per_target
             )
         return output
+
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        self._convert_state_dict_layout(state_dict, prefix)
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+
+    def _convert_state_dict_layout(self, state_dict, prefix) -> None:
+        """Rewrite another decoder layout into this one; every conversion is exact."""
+        V, N = self.output_size, self.num_outputs_per_target
+        weight_key, adapter_key, bias_key = (
+            prefix + "weight",
+            prefix + "adapter.weight",
+            prefix + "bias",
+        )
+        head_bias_keys = [f"{prefix}head_biases.{n}" for n in range(N)]
+        if all(k in state_dict for k in head_bias_keys):
+            state_dict[bias_key] = torch.stack(
+                [state_dict.pop(k) for k in head_bias_keys], dim=-1
+            )
+        bias = state_dict.get(bias_key)
+        if not self.is_tied:
+            # Untied decoders from pre-release builds carried an adapter. Fold it into the
+            # flat weight: out[v, n] = w_v . (A_n h) = (A_n^T w_v) . h
+            if adapter_key in state_dict and weight_key in state_dict:
+                adapter = state_dict.pop(adapter_key)
+                weight = state_dict[weight_key]
+                state_dict[weight_key] = torch.einsum(
+                    "vd,ndk->vnk", weight, adapter.view(N, weight.shape[1], -1)
+                ).reshape(V * N, -1)
+            if bias is not None and bias.ndim == 2:
+                state_dict[bias_key] = bias.reshape(-1)
+        elif self.bias.ndim == 2:
+            if bias is not None and bias.ndim == 1 and bias.numel() == V * N:
+                state_dict[bias_key] = bias.view(V, N)
+            elif bias is not None and bias.ndim == 1 and bias.numel() == V:
+                state_dict[bias_key] = bias.unsqueeze(1).expand(V, N).clone()
 
 
 class MVCFieldDecoder(nn.Module):
@@ -540,10 +909,12 @@ class LabelDecoder(nn.Module):
 
 
 class SCBaseFieldDecoder(nn.Module):
-    def __init__(self, config):
+    def __init__(self, config, embeddings: dict[str, nn.Embedding] | None = None):
         super().__init__()
         self.config = config
         self.field_decoders = nn.ModuleDict()
+        self.decoder_sources = {}  # decode_from of each decoder
+        should_tie = getattr(config, "tie_decoder_weights", False)
 
         for field in filter(lambda f: f.is_decode, self.config.fields):
             for decode_mode, decoder_kwargs in field.decode_modes.items():
@@ -559,15 +930,33 @@ class SCBaseFieldDecoder(nn.Module):
                 else:
                     output_dim = 1
 
+                # Only vocabulary-valued outputs can tie; wced decodes vocab_field's vocabulary
                 field_decoder_name = f"{field.field_name}_{decode_mode}"
+                embedding_weight = None
+                tie_field = decoder_kwargs.get("vocab_field", field.field_name)
+                if should_tie and decode_mode in ("token_scores", "wced"):
+                    embedding_weight = (embeddings or {}).get(tie_field)
+                    if embedding_weight is None:
+                        logger.warning(
+                            f"tie_decoder_weights is set but {field_decoder_name} is NOT "
+                            f"tied: field '{tie_field}' has no nn.Embedding, or "
+                            f"{type(self).__name__} was built without embeddings (only "
+                            "the SCBert and Llama multitask models tie)"
+                        )
+
                 field_decoder = make_field_decoder(
                     config=config,
                     field_name=field.field_name,
                     decode_mode=decode_mode,
                     output_dim=output_dim,
+                    embedding_weight=embedding_weight,
                     **decoder_kwargs,
                 )
+
                 self.field_decoders[field_decoder_name] = field_decoder
+                self.decoder_sources[field_decoder_name] = decoder_kwargs.get(
+                    "decode_from", "sequence"
+                )
 
     def forward(
         self,
@@ -577,6 +966,7 @@ class SCBaseFieldDecoder(nn.Module):
     ) -> dict[str, torch.Tensor]:
         field_logits = {}
         for field_decoder_name, field_decoder in self.field_decoders.items():
+            source = self.decoder_sources.get(field_decoder_name, "sequence")
             if "mvc" in field_decoder_name:
                 field_name = field_decoder_name.split("_")[0]
                 # MVC decoders MUST always produce output when configured
@@ -592,8 +982,17 @@ class SCBaseFieldDecoder(nn.Module):
                 field_logits[field_decoder_name] = field_decoder(
                     pooled_output, mvc_query_embeddings[field_name]
                 )
-            else:
+            elif source == "pooled":
+                field_logits[field_decoder_name] = field_decoder(pooled_output)
+            elif isinstance(source, int | list):
+                # One token or several concatenated, kept as a length-1 sequence
+                indices = source if isinstance(source, list) else [source]
+                field_logits[field_decoder_name] = field_decoder.forward_from_indices(
+                    hidden_states, indices
+                )
+            else:  # "sequence"; the Perceiver also slices its own CLS tokens from here
                 field_logits[field_decoder_name] = field_decoder(hidden_states)
+
         return field_logits
 
 
@@ -637,25 +1036,42 @@ class SCLabelFieldDecoder(SCBaseFieldDecoder):
 class SCPredictionHeadTransform(nn.Module):
     def __init__(self, config: SCModelConfigBase):
         super().__init__()
-        self.dense = nn.Linear(config.hidden_size, config.hidden_size)
-        if isinstance(config.hidden_act, str):
-            self.transform_act_fn = ACT2FN[config.hidden_act]
+        self.head_type = getattr(config, "prediction_head_type", "standard")
+
+        if self.head_type == "swiglu":
+            # SwiGLU: w_out(silu(w_gate x) * w_val x)
+            self.w_gate = nn.Linear(config.hidden_size, config.hidden_size, bias=False)
+            self.w_val = nn.Linear(config.hidden_size, config.hidden_size, bias=False)
+            self.w_out = nn.Linear(config.hidden_size, config.hidden_size, bias=False)
+            self.act = nn.SiLU()
+            self.LayerNorm = nn.LayerNorm(config.hidden_size, eps=config.layer_norm_eps)
         else:
-            self.transform_act_fn = config.hidden_act
-        self.LayerNorm = nn.LayerNorm(config.hidden_size, eps=config.layer_norm_eps)
+            # Standard BERT-style
+            self.dense = nn.Linear(config.hidden_size, config.hidden_size)
+            if isinstance(config.hidden_act, str):
+                self.transform_act_fn = ACT2FN[config.hidden_act]
+            else:
+                self.transform_act_fn = config.hidden_act
+            self.LayerNorm = nn.LayerNorm(config.hidden_size, eps=config.layer_norm_eps)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        hidden_states = self.dense(hidden_states)
-        hidden_states = self.transform_act_fn(hidden_states)
+        if self.head_type == "swiglu":
+            gate = self.act(self.w_gate(hidden_states))
+            val = self.w_val(hidden_states)
+            hidden_states = self.w_out(gate * val)
+        else:
+            hidden_states = self.dense(hidden_states)
+            hidden_states = self.transform_act_fn(hidden_states)
+
         hidden_states = self.LayerNorm(hidden_states)
         return hidden_states
 
 
 class SCLMPredictionHead(nn.Module):
-    def __init__(self, config):
+    def __init__(self, config, embeddings=None):
         super().__init__()
         self.transform = SCPredictionHeadTransform(config)
-        self.decoder = SCBaseFieldDecoder(config)
+        self.decoder = SCBaseFieldDecoder(config, embeddings=embeddings)
 
     def forward(
         self,
@@ -668,10 +1084,10 @@ class SCLMPredictionHead(nn.Module):
 
 
 class SCSequenceLabelPredictionHead(nn.Module):
-    def __init__(self, config):
+    def __init__(self, config, embeddings=None):
         super().__init__()
         self.transform = SCPredictionHeadTransform(config)
-        self.decoder = SCBaseFieldDecoder(config)
+        self.decoder = SCBaseFieldDecoder(config, embeddings=embeddings)
 
     def forward(self, hidden_states: torch.Tensor) -> dict[str, torch.Tensor]:
         hidden_states = self.transform(hidden_states)
@@ -679,9 +1095,9 @@ class SCSequenceLabelPredictionHead(nn.Module):
 
 
 class SCOnlyMLMHead(nn.Module):
-    def __init__(self, config):
+    def __init__(self, config, embeddings=None):
         super().__init__()
-        self.predictions = SCLMPredictionHead(config)
+        self.predictions = SCLMPredictionHead(config, embeddings=embeddings)
 
     def forward(
         self,
@@ -708,9 +1124,9 @@ class SCMultiTaskClassificationHead(nn.Module):
 
 
 class SCSequenceLabelingHead(nn.Module):
-    def __init__(self, config):
+    def __init__(self, config, embeddings=None):
         super().__init__()
-        self.predictions = SCSequenceLabelPredictionHead(config)
+        self.predictions = SCSequenceLabelPredictionHead(config, embeddings=embeddings)
 
     def forward(self, sequence_output: torch.Tensor) -> torch.Tensor:
         prediction_scores = self.predictions(sequence_output)
@@ -737,9 +1153,9 @@ class SCClassificationHead(nn.Module):
 
 
 class SCMultiTaskHead(nn.Module):
-    def __init__(self, config):
+    def __init__(self, config, embeddings=None):
         super().__init__()
-        self.predictions = SCOnlyMLMHead(config)
+        self.predictions = SCOnlyMLMHead(config, embeddings=embeddings)
         self.label_predictions = SCMultiTaskClassificationHead(config)
 
     def forward(
