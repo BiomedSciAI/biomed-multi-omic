@@ -101,12 +101,13 @@ class BaseTrainingModule(pl.LightningModule):
                 model_config.label_columns = []
 
         # Every released checkpoint pickles tie_word_embeddings=True (the old
-        # transformers default). These models never tie embeddings, so pin it to
-        # False rather than depend on tie_weights() tolerating the stale flag.
+        # transformers default). transformers' tying is never used (decoder tying is
+        # the separate `tie_decoder_weights`), so pin it to False rather than depend
+        # on tie_weights() tolerating the stale flag.
         if getattr(model_config, "tie_word_embeddings", False):
             logger.info(
-                "Forcing tie_word_embeddings=False: these models do not tie "
-                "input/output embeddings, and a checkpoint config predating that "
+                "Forcing tie_word_embeddings=False: transformers' tying is unused "
+                "(decoders tie via tie_decoder_weights), and a checkpoint config predating that "
                 "declaration otherwise crashes in tie_weights()."
             )
             model_config.tie_word_embeddings = False
@@ -426,10 +427,6 @@ class BaseTrainingModule(pl.LightningModule):
             self.log_metrics(
                 step_metrics, split="train", batch_size=batch_size, suffix="_step"
             )
-
-            # Diagnostic logging for decoder projection (every 1000 steps)
-            if batch_idx % 1000 == 0:
-                self._log_decoder_projection_diagnostics()
 
         if loss != 0.0:
             return loss
@@ -792,44 +789,6 @@ class BaseTrainingModule(pl.LightningModule):
             )
         plt.close(fig)
 
-    def _log_decoder_projection_diagnostics(self):
-        """
-        Log diagnostic metrics for decoder projection learning.
-
-        Tracks:
-        - Gradient norm: confirms gradients are flowing
-        - Distance from identity: confirms projection is learning
-        """
-        for name, module in self.model.named_modules():
-            if hasattr(module, "decoder_proj") and module.decoder_proj is not None:
-                proj = module.decoder_proj
-
-                # Gradient norm (confirms learning signal)
-                if proj.weight.grad is not None:
-                    grad_norm = proj.weight.grad.norm().item()
-                    self.log(
-                        f"decoder_proj/{name}/grad_norm",
-                        grad_norm,
-                        on_step=True,
-                        on_epoch=False,
-                        sync_dist=True,
-                    )
-
-                # Distance from identity (confirms movement)
-                identity = torch.eye(
-                    proj.weight.shape[0],
-                    device=proj.weight.device,
-                    dtype=proj.weight.dtype,
-                )
-                distance = (proj.weight - identity).norm().item()
-                self.log(
-                    f"decoder_proj/{name}/distance_from_identity",
-                    distance,
-                    on_step=True,
-                    on_epoch=False,
-                    sync_dist=True,
-                )
-
     def configure_optimizers(self):
         optimizer_grouped_parameters = get_weight_decay_groups(
             self.trainer_config.weight_decay, self.model
@@ -1074,13 +1033,16 @@ def get_weight_decay_groups(weight_decay, model):
         # Import here to avoid circular dependency
         from bmfm_targets.models.predictive.layers import (
             FieldDecoder,
+            NearIdentityLinear,
             PerceiverWCEDDecoder,
         )
 
         whitelist_weight_modules = (torch.nn.Linear,)
         # Matched on their own `weight` only: the Perceiver also contains LayerNorms
         decoder_weight_modules = (FieldDecoder, PerceiverWCEDDecoder)
+        # NearIdentityLinear: decay would pull it toward zero, not toward identity
         blacklist_weight_modules = (
+            NearIdentityLinear,
             torch.nn.LayerNorm,
             torch.nn.Embedding,
             torch.nn.Conv2d,
@@ -1107,8 +1069,8 @@ def get_weight_decay_groups(weight_decay, model):
                 elif "lora_magnitude_vector" in pn:
                     no_decay.add(fpn)
                 elif pn.endswith("weight") and isinstance(m, blacklist_weight_modules):
-                    # weights of blacklist modules will NOT be weight decayed
-                    # Check blacklist BEFORE whitelist to give blacklist precedence
+                    # weights of blacklist modules will NOT be weight decayed; checked
+                    # before the whitelist because NearIdentityLinear is an nn.Linear
                     no_decay.add(fpn)
                 elif pn.endswith("weight") and isinstance(m, whitelist_weight_modules):
                     # weights of whitelist modules will be weight decayed

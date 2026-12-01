@@ -42,6 +42,12 @@ class LlamaForMaskedLMConfig(LlamaConfig):
 
 
 class LlamaForMultiTaskConfig(LlamaWithPoolingHeadConfig):
+    """
+    Decoder options as in SCBertConfig: `prediction_head_type`, `tie_decoder_weights`,
+    `detach_decoder_gradients`, `decoder_projection`. `initializer_range` sets the init
+    std of the decoders that initialize themselves (Perceiver, near-identity projections).
+    """
+
     def __init__(
         self,
         hidden_act="gelu",

@@ -160,7 +160,7 @@ class LlamaForMaskedLMModel(nn.Module, CheckpointMixin):
 
         return MaskedLMOutputWithEmbeddings(
             logits=logits,
-            hidden_states=[outputs.last_hidden_state],
+            hidden_states=outputs.last_hidden_state,
             embeddings=cls_embeddings,
         )
 
@@ -173,10 +173,7 @@ class LlamaForMultiTaskModel(nn.Module, CheckpointMixin):
 
         self.config = config
         self.core = LlamaEncoderWithPoolingHead(config)
-
-        # Extract embeddings for weight tying if enabled
         embeddings = extract_field_embeddings(self.core.encoder.embeddings, config)
-
         self.cls = SCMultiTaskHead(config, embeddings=embeddings)
         self.load_checkpoint()
 

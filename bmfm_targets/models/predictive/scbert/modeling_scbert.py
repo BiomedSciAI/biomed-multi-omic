@@ -394,8 +394,13 @@ class SCBertPreTrainedModel(AttentionMaskMixin, PreTrainedModel):
             nn.init.zeros_(module.bias)
             nn.init.ones_(module.weight)
         elif isinstance(module, FieldDecoder | PerceiverWCEDDecoder):
-            # Not nn.Linear subclasses, so the branch above misses their weight and bias
-            module.reset_parameters()
+            # Not nn.Linear subclasses: the same init the nn.Linear branch gives, for the
+            # weight they own (a tied one belongs to, and is initialized with, the embedding)
+            if not module.is_tied:
+                nn.init.normal_(
+                    module.weight, mean=0.0, std=self.config.initializer_range
+                )
+            nn.init.zeros_(module.bias)
 
     def _set_gradient_checkpointing(self, module, value=False):
         if isinstance(module, SCBertEncoder):
@@ -909,10 +914,7 @@ class SCBertForMultiTaskModeling(SCBertPreTrainedModel):
 
         self.dropout = nn.Dropout(config.classifier_dropout)
         self.scbert = SCBertModel(config)
-
-        # Extract embeddings for weight tying if enabled
         embeddings = extract_field_embeddings(self.scbert.embeddings, config)
-
         self.cls = SCMultiTaskHead(config, embeddings=embeddings)
         # Initialize weights and apply final processing
         self.post_init()

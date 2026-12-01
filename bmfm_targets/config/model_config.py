@@ -25,9 +25,10 @@ class SCModelConfigBase(PretrainedConfig):
     is_decoder: bool = False
     add_cross_attention: bool = False
     chunk_size_feed_forward: int = 0
-    # These models do not tie input/output embeddings. Declared explicitly so
+    # transformers' input/output tying is never used: declared explicitly so
     # transformers >= 5 get_expanded_tied_weights_keys() short-circuits to {} and
     # never inspects _tied_weights_keys (which we therefore don't need to set).
+    # Decoder tying is our own, opt-in `tie_decoder_weights` (see layers.py).
     tie_word_embeddings = False
 
     def to_dict(self):
@@ -121,6 +122,18 @@ class SCBertConfig(SCModelConfigBase):
             relevant if `config.is_decoder=True`.
         classifier_dropout (`float`, *optional*):
             The dropout ratio for the classification head.
+        prediction_head_type (`str`, *optional*, defaults to `"standard"`):
+            Transform before the field decoders: `"standard"` (dense + activation) or
+            `"swiglu"` (gated). Changes the head's parameters, so set it only when training.
+        tie_decoder_weights (`bool`, *optional*, defaults to `False`):
+            `token_scores` and `wced` decoders reuse the input embedding of the field
+            they predict (`vocab_field` for wced). Multitask models only; elsewhere a
+            warning is logged and decoders stay untied. Unrelated to transformers'
+            `tie_word_embeddings`, which is always False here.
+        detach_decoder_gradients (`bool`, *optional*, defaults to `False`):
+            Stop the decoder loss from updating the tied embedding directly.
+        decoder_projection (`bool`, *optional*, defaults to `False`):
+            Learnable near-identity projection of the tied matrix, one per WCED output.
 
     """
 

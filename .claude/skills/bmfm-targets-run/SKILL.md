@@ -195,4 +195,4 @@ Load on demand:
 - `references/overrides.md` — when a yaml fails with a Hydra error.
 - `references/data_prep.md` — when the h5ad isn't split-ready or you need to inspect label columns.
 - `references/interpret.md` — for any interpret task.
-- `references/fields_tokenizer.md` — for custom pretraining: new vocabs, new field/loss combinations, `decode_modes`.
+- `references/fields_tokenizer.md` — for custom pretraining: new vocabs, new field/loss combinations, `decode_modes`, decoder options (weight tying, Perceiver, `decode_from: 0` for WCED memory).
